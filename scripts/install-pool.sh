@@ -163,6 +163,7 @@ User=root
 ExecStart=/usr/local/bin/dinero-sv2-pool --bind __BIND__ --rpc-url __RPC_URL__ --cookie __COOKIE__ --payout-address __PAYOUT_ADDRESS__ --tp-key /etc/dinero-sv2/pool-static.key --pplns-journal /var/lib/dinero-sv2/pplns-journal.jsonl --ops-bind 127.0.0.1:4445 --ops-token-file /etc/dinero-sv2/ops-token --payout-address-file /etc/dinero-sv2/payout-address --shared-fee-bps-file /etc/dinero-sv2/shared-fee-bps --shared-fee-bps __FEE_BPS____OPS_ALLOW_PAYOUT_CHANGE____OPS_ALLOW_FEE_CHANGE__
 Restart=on-failure
 RestartSec=5
+LimitNOFILE=65536
 [Install]
 WantedBy=multi-user.target
 FALLBACK

@@ -11,7 +11,40 @@ use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::pace::Pace;
+
+/// The node refused a request before looking at it: too many at once (503) or
+/// too many per second (429). Nothing was done, so asking again is safe for
+/// every request, a found block included.
+#[derive(Debug, thiserror::Error)]
+#[error("node is busy (rpc {method}: {reason})")]
+pub struct NodeBusy {
+    method: String,
+    reason: String,
+}
+
+/// True when the connection failed or broke off. A request that ran into its
+/// time limit does not count: the node may still be working on it.
+pub fn connection_lost(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .any(|cause| {
+            !cause.is_timeout() && (cause.is_request() || cause.is_body() || cause.is_decode())
+        })
+}
+
+/// The same without a node that is not there at all.
+fn connection_broke_off(error: &anyhow::Error) -> bool {
+    connection_lost(error)
+        && !error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+            .any(reqwest::Error::is_connect)
+}
 
 /// How to authenticate against dinerod.
 #[derive(Clone, Debug)]
@@ -41,6 +74,8 @@ pub struct RpcClient {
     http: Client,
     url: String,
     auth_header: String,
+    timeout: Duration,
+    miner_jobs: Arc<Pace>,
 }
 
 #[derive(Serialize)]
@@ -90,6 +125,8 @@ impl RpcClient {
                 .context("building reqwest client")?,
             url,
             auth_header: auth.to_header()?,
+            timeout,
+            miner_jobs: Arc::default(),
         })
     }
 
@@ -99,7 +136,58 @@ impl RpcClient {
         self.call(method, params).await
     }
 
+    /// Work for one miner, built by the node. Waits for its turn and keeps
+    /// asking a node that is busy or drops the connection: only an answer ends
+    /// it, or the caller dropping it because newer work replaced this one.
+    pub async fn miner_job(&self, params: Value) -> Result<Value> {
+        let _waiting = self.miner_jobs.wait();
+        loop {
+            let turn = self.miner_jobs.turn().await;
+            match self.call_once("mining.getjob", &params).await {
+                Err(error) if error.is::<NodeBusy>() || connection_lost(&error) => {
+                    drop(turn);
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                answer => return answer,
+            }
+        }
+    }
+
+    /// Miners still waiting for this node to build their work.
+    pub fn miner_jobs_waiting(&self) -> usize {
+        self.miner_jobs.waiting()
+    }
+
+    /// One request that changes nothing in the node. Asked again when the
+    /// connection breaks off, as a node with too many connections does it.
     async fn call<P: Serialize>(&self, method: &str, params: P) -> Result<Value> {
+        for _ in 0..3 {
+            match self.call_while_busy(method, &params).await {
+                Err(error) if connection_broke_off(&error) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                answer => return answer,
+            }
+        }
+        self.call_while_busy(method, &params).await
+    }
+
+    /// One request, repeated for up to its time limit while the node is busy.
+    async fn call_while_busy<P: Serialize>(&self, method: &str, params: P) -> Result<Value> {
+        let started = Instant::now();
+        let mut pause = Duration::from_millis(50);
+        loop {
+            match self.call_once(method, &params).await {
+                Err(error) if error.is::<NodeBusy>() && started.elapsed() < self.timeout => {
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(Duration::from_millis(400));
+                }
+                answer => return answer,
+            }
+        }
+    }
+
+    async fn call_once<P: Serialize>(&self, method: &str, params: P) -> Result<Value> {
         let req = Request {
             jsonrpc: "1.0",
             id: 0,
@@ -114,6 +202,14 @@ impl RpcClient {
             .send()
             .await
             .with_context(|| format!("posting {method}"))?;
+        if matches!(resp.status().as_u16(), 429 | 503) {
+            let reason = resp.text().await.unwrap_or_default();
+            return Err(NodeBusy {
+                method: method.to_owned(),
+                reason,
+            }
+            .into());
+        }
         let body: Value = resp.json().await.context("decoding RPC JSON")?;
         if let Some(err) =
             body.get("error")
@@ -230,7 +326,7 @@ impl RpcClient {
     /// `error` (and usually a `code`) field in the result object.
     pub async fn submit_block(&self, block_hex: &str) -> Result<SubmitBlockResult> {
         let v = self
-            .call("submitblock", serde_json::json!([block_hex]))
+            .call_while_busy("submitblock", serde_json::json!([block_hex]))
             .await?;
         if v.is_null() {
             return Ok(SubmitBlockResult::Accepted);

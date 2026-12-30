@@ -179,7 +179,7 @@ pub async fn derive_shared(
 ) -> Result<SharedTemplate> {
     let request = json!({"address":base.address,"base_job_id":base.job_id,"coinbase_extranonce":channel,"include_block":true,
         "coinbase_outputs": outputs.iter().map(|o| json!({"script_pubkey_hex":hex::encode(&o.script_pubkey),"value_una":o.value_una})).collect::<Vec<_>>()});
-    let result = base.client.call_raw("mining.getjob", request).await?;
+    let result = base.client.miner_job(request).await?;
     let (derived, origin) = map_job(
         &result,
         pt.wire.template_id,

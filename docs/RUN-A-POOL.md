@@ -111,7 +111,7 @@ journalctl -fu dinero-sv2-pool
 ```
 
 You want to see `new template`, `accepted shared share`, and eventually
-`★ SHARED block ACCEPTED — split across contributors`.
+`★ block accepted by dinerod`, with the payouts of a shared block.
 
 ### Operator status endpoint
 

@@ -68,6 +68,7 @@ pub struct Frame {
 /// Active, handshake-completed Noise session on top of `S`.
 pub struct NoiseSession<S> {
     stream: S,
+    incoming: Incoming,
     transport: TransportState,
     peer_static: [u8; 32],
 }
@@ -105,6 +106,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseSession<S> {
             .context("into_transport_mode (responder)")?;
         Ok(Self {
             stream,
+            incoming: Incoming::default(),
             transport,
             peer_static,
         })
@@ -161,6 +163,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseSession<S> {
             .context("into_transport_mode (initiator)")?;
         Ok(Self {
             stream,
+            incoming: Incoming::default(),
             transport,
             peer_static,
         })
@@ -200,11 +203,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseSession<S> {
     }
 
     /// Receive one encrypted SV2 frame. Returns `Ok(None)` on clean EOF.
+    ///
+    /// Safe to drop in `tokio::select!`: what has arrived of a frame stays
+    /// with the session and the next call continues there.
     pub async fn read_frame(&mut self) -> Result<Option<Frame>> {
-        let cipher = match read_u24_prefixed_opt(&mut self.stream).await? {
-            Some(c) => c,
-            None => return Ok(None),
-        };
+        if !self.incoming.fill(&mut self.stream).await? {
+            return Ok(None);
+        }
+        let cipher = self.incoming.take();
         let mut plain = vec![0u8; cipher.len()];
         let n = self
             .transport
@@ -236,9 +242,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseSession<S> {
     }
 
     /// Split an active session into independent read and write halves so a
-    /// `select!` loop can drive reads in one task and writes in another
-    /// without dropping a read-in-progress (which would desync the Noise
-    /// cipher).
+    /// `select!` loop can drive reads in one task and writes in another.
     ///
     /// Both halves share the underlying `TransportState` behind a mutex;
     /// the mutex is only acquired for the synchronous cipher operation
@@ -253,6 +257,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseSession<S> {
         (
             NoiseReader {
                 stream: r,
+                incoming: self.incoming,
                 transport: std::sync::Arc::clone(&shared),
             },
             NoiseWriter {
@@ -276,25 +281,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseSession<S> {
     }
 }
 
-/// Reader half of a split Noise session. `read_frame` is safe to drop in
-/// `tokio::select!` only at its first await point — callers that care
-/// about cancel-safety should instead run this in a dedicated task and
-/// forward frames via a channel.
+/// Reader half of a split Noise session. Like the session's own, its
+/// `read_frame` is safe to drop in `tokio::select!`.
 pub struct NoiseReader<R> {
     stream: R,
+    incoming: Incoming,
     transport: std::sync::Arc<tokio::sync::Mutex<TransportState>>,
 }
 
 impl<R: AsyncRead + Unpin> NoiseReader<R> {
     /// Receive one encrypted SV2 frame. Returns `Ok(None)` on clean EOF.
     pub async fn read_frame(&mut self) -> Result<Option<Frame>> {
-        let cipher = match read_u24_prefixed_opt(&mut self.stream).await? {
-            Some(c) => c,
-            None => return Ok(None),
-        };
-        let mut plain = vec![0u8; cipher.len()];
+        if !self.incoming.fill(&mut self.stream).await? {
+            return Ok(None);
+        }
+        let (cipher, mut plain);
         let n = {
             let mut t = self.transport.lock().await;
+            // Taken only now that nothing is left to wait for.
+            cipher = self.incoming.take();
+            plain = vec![0u8; cipher.len()];
             t.read_message(&cipher, &mut plain)
                 .context("transport read_message")?
         };
@@ -383,8 +389,10 @@ async fn write_u24_prefixed<W: AsyncWrite + Unpin>(w: &mut W, data: &[u8]) -> Re
     if data.len() > U24_MAX {
         bail!("message too long for u24 prefix: {}", data.len());
     }
-    w.write_all(&u24_le(data.len() as u32)).await?;
-    w.write_all(data).await?;
+    let mut message = Vec::with_capacity(3 + data.len());
+    message.extend_from_slice(&u24_le(data.len() as u32));
+    message.extend_from_slice(data);
+    w.write_all(&message).await?;
     w.flush().await?;
     Ok(())
 }
@@ -398,17 +406,42 @@ async fn read_u24_prefixed<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-async fn read_u24_prefixed_opt<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Vec<u8>>> {
-    let mut lb = [0u8; 3];
-    match r.read_exact(&mut lb).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
+/// The message on its way in, length prefix included. It outlives a dropped
+/// read, which would otherwise take the bytes it had already read with it and
+/// leave the session in the middle of a message.
+#[derive(Default)]
+struct Incoming(Vec<u8>);
+
+impl Incoming {
+    /// Read until one whole message is there. False when the peer closed the
+    /// line instead of starting another one.
+    async fn fill<R: AsyncRead + Unpin>(&mut self, r: &mut R) -> Result<bool> {
+        loop {
+            let have = self.0.len();
+            let wanted = match self.0.get(..3) {
+                Some(prefix) => 3 + u24_from_le(prefix) as usize,
+                None => 3,
+            };
+            if have >= 3 && have == wanted {
+                return Ok(true);
+            }
+            let mut chunk = [0u8; 1024];
+            let size = chunk.len().min(wanted - have);
+            // A single `read` either delivers bytes or has taken none.
+            match r.read(&mut chunk[..size]).await? {
+                0 if have < 3 => return Ok(false),
+                0 => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()),
+                count => self.0.extend_from_slice(&chunk[..count]),
+            }
+        }
     }
-    let len = u24_from_le(&lb) as usize;
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).await?;
-    Ok(Some(buf))
+
+    /// The message that `fill` completed, without its prefix.
+    fn take(&mut self) -> Vec<u8> {
+        let message = self.0.split_off(3);
+        self.0.clear();
+        message
+    }
 }
 
 #[cfg(test)]
@@ -574,5 +607,112 @@ mod tests {
         let f = client.read_frame().await.unwrap().unwrap();
         assert_eq!(f.msg_type, 0xAA);
         assert!(f.payload.is_empty());
+    }
+
+    /// Hand bytes on one at a time, as a slow or far-away line does.
+    async fn trickle(mut from: tokio::io::DuplexStream, mut to: tokio::io::DuplexStream) {
+        let mut byte = [0u8; 1];
+        while matches!(from.read(&mut byte).await, Ok(1)) {
+            tokio::time::sleep(std::time::Duration::from_micros(300)).await;
+            if to.write_all(&byte).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// A `select!` loop drops the read whenever something else is ready. What
+    /// had arrived of the message by then must not be lost.
+    #[tokio::test]
+    async fn a_read_dropped_halfway_loses_nothing() {
+        let keys = StaticKeys::generate().unwrap();
+        let (near, far) = duplex(4096);
+        let sender = tokio::spawn({
+            let keys = keys.clone();
+            async move {
+                let mut session = NoiseSession::accept_nx(near, &keys).await.unwrap();
+                for number in 0..20u8 {
+                    session.write_frame(number, &[number; 40]).await.unwrap();
+                }
+                session
+            }
+        });
+        let mut session = NoiseSession::initiate_nx(far, Some(&keys.public)).await.unwrap();
+        // Continue over a slow line, with whatever the handshake left behind.
+        let (slow_in, slow_out) = duplex(4096);
+        let fast = std::mem::replace(&mut session.stream, slow_out);
+        let line = tokio::spawn(trickle(fast, slow_in));
+
+        let mut dropped = 0;
+        let mut received = Vec::new();
+        while received.len() < 10 {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(std::time::Duration::from_millis(2)) => dropped += 1,
+                frame = session.read_frame() => received.push(frame.unwrap().unwrap()),
+            }
+        }
+        assert!(dropped > 10, "no read was dropped, so nothing was tested");
+
+        // The same after splitting, even in the middle of a message.
+        let (mut reader, _writer) = session.split();
+        while received.len() < 20 {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(std::time::Duration::from_millis(2)) => {}
+                frame = reader.read_frame() => received.push(frame.unwrap().unwrap()),
+            }
+        }
+        for (number, frame) in received.iter().enumerate() {
+            assert_eq!(frame.msg_type as usize, number);
+            assert_eq!(frame.payload, [number as u8; 40]);
+        }
+        drop(sender.await.unwrap());
+        line.abort();
+    }
+
+    #[tokio::test]
+    async fn an_ending_line_is_told_apart_from_a_cut_message() {
+        async fn read_all(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+            let mut incoming = Incoming::default();
+            let mut line = bytes;
+            Ok(incoming.fill(&mut line).await?.then(|| incoming.take()))
+        }
+        assert_eq!(read_all(&[]).await.unwrap(), None);
+        assert_eq!(read_all(&[2, 0, 0, 7, 8]).await.unwrap(), Some(vec![7, 8]));
+        assert_eq!(read_all(&[0, 0, 0]).await.unwrap(), Some(vec![]));
+        assert!(read_all(&[2, 0, 0, 7]).await.is_err());
+        assert!(read_all(&[2, 0, 0]).await.is_err());
+    }
+
+    /// Sent in parts, the rest would wait on the network until the other side
+    /// has confirmed the first part.
+    #[tokio::test]
+    async fn a_message_leaves_in_one_piece() {
+        struct Line(Vec<Vec<u8>>);
+        impl AsyncWrite for Line {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                bytes: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                self.0.push(bytes.to_vec());
+                std::task::Poll::Ready(Ok(bytes.len()))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let mut line = Line(Vec::new());
+        write_u24_prefixed(&mut line, &[7, 8]).await.unwrap();
+        assert_eq!(line.0, [vec![2, 0, 0, 7, 8]]);
     }
 }
