@@ -56,8 +56,8 @@ Replace the payout script with one of your own taproot/quantum-safe outputs:
 ```sh
 ./target/release/dinero-sv2-gpu-miner \
   --backend cuda \
-  --pool 173.249.200.59:4444 \
-  --server-pubkey bcaa90dba639e2d57baa4c6de8c88647a82f02669cb0395f0d9a44c0e4ec2931 \
+  --pool pool.dinerolabs.org:4444 \
+  --server-pubkey bd234fae178f4622a3d252b7badfd20916a632d5fffe9c8a2540d842f68cdf7c \
   --payout-script-hex 5120<32-byte-program> \
   --json
 ```
