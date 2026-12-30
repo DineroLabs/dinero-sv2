@@ -6,7 +6,13 @@ use std::path::PathBuf;
 /// next reconnect — never a client re-release.
 pub const DEFAULT_POOL: &str = "pool.dinerolabs.org:4444";
 pub const DEFAULT_POOL_PUBKEY: &str =
-    "3c879d90c9bb430493dfbf02cecbb93c3ae0d9d6c31d0757595e353fbe927417";
+    "bd234fae178f4622a3d252b7badfd20916a632d5fffe9c8a2540d842f68cdf7c";
+/// Keys the default pool used before. One that somebody typed in was saved,
+/// and must not lock the miner out of the pool after an update.
+const RETIRED_POOL_PUBKEYS: [&str; 2] = [
+    "3c879d90c9bb430493dfbf02cecbb93c3ae0d9d6c31d0757595e353fbe927417",
+    "bcaa90dba639e2d57baa4c6de8c88647a82f02669cb0395f0d9a44c0e4ec2931",
+];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct FileConfig {
@@ -66,7 +72,9 @@ pub fn resolve(flags: &FileConfig, file: &FileConfig, cores: usize) -> Effective
     let server_pubkey = flags
         .server_pubkey
         .as_ref()
-        .or(file.server_pubkey.as_ref())
+        .or(file.server_pubkey.as_ref().filter(|key| {
+            pool != DEFAULT_POOL || !RETIRED_POOL_PUBKEYS.contains(&key.to_lowercase().as_str())
+        }))
         .map(|s| s.to_string())
         .or_else(|| {
             if pool == DEFAULT_POOL {
@@ -167,6 +175,31 @@ mod tests {
         let e2 = resolve(&FileConfig::default(), &FileConfig::default(), 8);
         assert_eq!(e2.pool, DEFAULT_POOL);
         assert_eq!(e2.server_pubkey.as_deref(), Some(DEFAULT_POOL_PUBKEY));
+    }
+
+    #[test]
+    fn a_saved_key_the_pool_no_longer_uses_gives_way() {
+        let saved = |pool: Option<&str>, key: &str| FileConfig {
+            pool: pool.map(String::from),
+            server_pubkey: Some(key.to_string()),
+            ..FileConfig::default()
+        };
+        let none = FileConfig::default();
+        for old in RETIRED_POOL_PUBKEYS {
+            assert_ne!(old, DEFAULT_POOL_PUBKEY);
+            for pool in [None, Some(DEFAULT_POOL)] {
+                let e = resolve(&none, &saved(pool, &old.to_uppercase()), 8);
+                assert_eq!(e.server_pubkey.as_deref(), Some(DEFAULT_POOL_PUBKEY));
+            }
+            // What is asked for now, or saved for another pool, stays.
+            let e = resolve(&saved(None, old), &none, 8);
+            assert_eq!(e.server_pubkey.as_deref(), Some(old));
+            let e = resolve(&none, &saved(Some("other.example:4444"), old), 8);
+            assert_eq!(e.server_pubkey.as_deref(), Some(old));
+        }
+        let own = "ab".repeat(32);
+        let e = resolve(&none, &saved(None, &own), 8);
+        assert_eq!(e.server_pubkey, Some(own));
     }
 
     #[test]
