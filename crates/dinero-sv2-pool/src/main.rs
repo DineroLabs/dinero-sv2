@@ -530,7 +530,15 @@ async fn main() -> Result<()> {
                     (Some(_), None) => true,
                     (None, _) => false,
                 };
-                if job_available && !tip_changed && !stale_same_tip && !backend_changed {
+                // The node keeps few jobs and builds one per miner. Newer work
+                // for the same block would send everybody still waiting to the
+                // back of the queue, so let the queue run empty first, unless
+                // it never does.
+                let overdue = refresh_same_tip
+                    .zip(last_template_at)
+                    .is_some_and(|(window, at)| at.elapsed() >= window * 8);
+                let refresh_due = stale_same_tip && (rpc.miner_jobs_waiting() == 0 || overdue);
+                if job_available && !tip_changed && !refresh_due && !backend_changed {
                     continue;
                 }
                 if tip_changed || backend_changed {
@@ -1001,7 +1009,15 @@ async fn main() -> Result<()> {
                 }
                 continue;
             }
-            accepted = listener.accept() => accepted?,
+            accepted = listener.accept() => match accepted {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    // That concerns one connection; carry on with the others.
+                    warn!(%error, "could not accept a connection");
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+            },
         };
         let rx = rx.clone();
         let backends = backends.clone();
@@ -1018,7 +1034,7 @@ async fn main() -> Result<()> {
         let utreexo_maturity_leaf_height = args.utreexo_maturity_leaf_height;
         tokio::spawn(async move {
             info!(%peer, channel_id, "miner connected — handshake starting");
-            let session = match NoiseSession::accept_nx(sock, &keys).await {
+            let session = match in_time(NoiseSession::accept_nx(sock, &keys)).await {
                 Ok(s) => s,
                 Err(e) => {
                     warn!(%peer, error = %e, "noise handshake failed");
@@ -1059,6 +1075,15 @@ async fn main() -> Result<()> {
     }
 }
 
+/// How long a new connection may stay silent at each step before it mines.
+const OPENING_STEP: Duration = Duration::from_secs(15);
+
+async fn in_time<T>(step: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(OPENING_STEP, step)
+        .await
+        .context("the connection stayed silent")?
+}
+
 fn default_cookie_path() -> String {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     format!("{home}/.dinero/.cookie")
@@ -1086,8 +1111,7 @@ async fn serve_miner(
     utreexo_maturity_leaf_height: u32,
 ) -> Result<()> {
     // ---- Phase A: SetupConnection ----
-    let f = session
-        .read_frame()
+    let f = in_time(session.read_frame())
         .await?
         .context("EOF before SetupConnection")?;
     if f.msg_type != MSG_SETUP_CONNECTION {
@@ -1160,8 +1184,7 @@ async fn serve_miner(
     );
 
     // ---- Phase B: OpenStandardMiningChannel ----
-    let f = session
-        .read_frame()
+    let f = in_time(session.read_frame())
         .await?
         .context("EOF before OpenStandardMiningChannel")?;
     if f.msg_type != MSG_OPEN_STANDARD_MINING_CHANNEL {
@@ -1252,7 +1275,11 @@ async fn serve_miner(
     let mut current_shared: Option<Arc<SharedTemplate>> = None;
     let mut current_solo: Option<Arc<SharedTemplate>> = None;
     let mut solo_payout: Option<Vec<u8>> = None;
+    // This channel's next work while the node still builds it. The session
+    // goes on meanwhile: shares for the installed job keep counting.
+    let mut preparing: Option<Preparing> = None;
     let immutable_solo = setup.flags & dinero_sv2_codec::sv2::FLAG_IMMUTABLE_SOLO != 0;
+    let height_enabled = setup.flags & dinero_sv2_codec::sv2::FLAG_JOB_HEIGHT != 0;
     let mut last_sequence_number: u32 = 0;
     // None = solo; Some(payout_script) = shared mode. Modern miners send
     // SetRewardMode immediately after channel-open success. Wait briefly
@@ -1322,46 +1349,27 @@ async fn serve_miner(
             template_id = bundle.pt.wire.template_id,
             "installing initial backend job generation"
         );
-        match &reward_mode {
-            Some(payout_script) => {
-                if let Some(st) =
-                    derive_channel_shared(&bundle, channel_id, utreexo_maturity_leaf_height).await
-                {
-                    push_shared_job(
-                        &mut session,
-                        channel_id,
-                        &st,
-                        &window,
-                        payout_script,
-                        setup.flags & dinero_sv2_codec::sv2::FLAG_JOB_HEIGHT != 0,
-                    )
-                    .await?;
-                    current_shared = Some(st);
-                }
-            }
-            None => {
-                if bundle.orchard.is_some() {
-                    current_solo = install_orchard_solo(
-                        &bundle,
-                        solo_payout.as_deref(),
-                        immutable_solo,
-                        channel_id,
-                        &mut session,
-                        setup.flags & dinero_sv2_codec::sv2::FLAG_JOB_HEIGHT != 0,
-                    )
-                    .await?;
-                } else {
-                    push_job(
-                        &mut session,
-                        channel_id,
-                        &bundle.pt,
-                        setup.flags & dinero_sv2_codec::sv2::FLAG_JOB_HEIGHT != 0,
-                    )
-                    .await?
-                }
-            }
+        if reward_mode.is_some() {
+            preparing = Some(prepare_shared(
+                bundle,
+                channel_id,
+                utreexo_maturity_leaf_height,
+            ));
+        } else if bundle.orchard.is_some() {
+            preparing = Some(
+                prepare_orchard_solo(
+                    bundle,
+                    solo_payout.as_deref(),
+                    immutable_solo && height_enabled,
+                    channel_id,
+                    &mut session,
+                )
+                .await?,
+            );
+        } else {
+            push_job(&mut session, channel_id, &bundle.pt, height_enabled).await?;
+            current = Some(bundle);
         }
-        current = Some(bundle);
     }
 
     // Vardiff measurement: count accepted shares since the last
@@ -1388,6 +1396,10 @@ async fn serve_miner(
                     return Ok(());
                 }
                 let maybe_bundle = rx.borrow_and_update().clone();
+                if maybe_bundle.is_none() {
+                    // The parent is no longer known to be the tip.
+                    preparing = None;
+                }
                 if let Some(bundle) = maybe_bundle {
                     debug!(
                         backend = %bundle.backend_endpoint,
@@ -1407,40 +1419,59 @@ async fn serve_miner(
                             // what the miner is actually hashing (still
                             // the old merkle_root/mempool set), silently
                             // failing valid — even block-worthy — shares.
-                            if bundle.solo_changed {
+                            // A channel without work for this parent needs it
+                            // even then.
+                            let has_work = current.as_ref().is_some_and(|installed| {
+                                same_context(installed, &bundle)
+                            }) && (bundle.orchard.is_none() || current_solo.is_some());
+                            if bundle.solo_changed || !has_work {
                                 if bundle.orchard.is_some() {
-                                    if let Some(job) = install_orchard_solo(&bundle, solo_payout.as_deref(), immutable_solo,
-                                        channel_id, &mut session, setup.flags & dinero_sv2_codec::sv2::FLAG_JOB_HEIGHT != 0).await? {
-                                        current_solo=Some(job);current=Some(bundle);
-                                    }
+                                    preparing = Some(prepare_orchard_solo(bundle, solo_payout.as_deref(),
+                                        immutable_solo && height_enabled, channel_id, &mut session).await?);
                                 } else {
+                                    preparing = None;
                                     current_solo=None;
-                                    push_job(&mut session, channel_id, &bundle.pt, setup.flags & dinero_sv2_codec::sv2::FLAG_JOB_HEIGHT != 0).await?;
+                                    push_job(&mut session, channel_id, &bundle.pt, height_enabled).await?;
                                     current = Some(bundle);
                                 }
                             }
                         }
-                        Some(payout_script) => {
+                        Some(_) => {
                             // If the shared build failed this refresh
                             // (logged in the producer), skip the push —
                             // the miner keeps its last job until the
                             // next successful refresh. Never crash.
-                            if let Some(st) = derive_channel_shared(
-                                &bundle,
+                            preparing = Some(prepare_shared(
+                                bundle,
                                 channel_id,
                                 utreexo_maturity_leaf_height,
-                            ).await {
-                                push_shared_job(&mut session, channel_id, &st, &window, payout_script, setup.flags & dinero_sv2_codec::sv2::FLAG_JOB_HEIGHT != 0).await?;
-                                current_shared = Some(st);
-                                // Keep the daemon-derived block target paired
-                                // with the exact per-channel template that was
-                                // actually sent. On a failed refresh the miner
-                                // continues its previous job and validation must
-                                // continue using that previous bundle too.
-                                current = Some(bundle);
-                            }
+                            ));
                         }
                     }
+                }
+            }
+
+            prepared = async {
+                preparing.as_mut().expect("guarded by the condition").finished().await
+            }, if preparing.is_some() => {
+                preparing = None;
+                let (bundle, job) = prepared?;
+                if let Some(job) = job {
+                    match &reward_mode {
+                        Some(payout_script) => {
+                            push_shared_job(&mut session, channel_id, &job, &window, payout_script, height_enabled).await?;
+                            current_shared = Some(job);
+                        }
+                        None => {
+                            push_orchard_solo(&bundle, &job, solo_payout.as_deref(), channel_id, &mut session).await?;
+                            current_solo = Some(job);
+                        }
+                    }
+                    // Keep the daemon-derived block target paired with the
+                    // exact per-channel template that was actually sent. On a
+                    // failed refresh the miner continues its previous job and
+                    // validation must continue using that previous bundle too.
+                    current = Some(bundle);
                 }
             }
 
@@ -1530,19 +1561,17 @@ async fn serve_miner(
                                         payout = %hex::encode(&m.payout_script),
                                         "miner switched to SHARED mode"
                                     );
-                                    reward_mode = Some(m.payout_script.clone());
-                                    // Push the current shared job immediately so the
-                                    // miner doesn't idle until the next refresh.
-                                    if let Some(bundle) = current.as_ref() {
-                                        if let Some(st) = derive_channel_shared(
-                                            bundle,
-                                            channel_id,
-                                            utreexo_maturity_leaf_height,
-                                        ).await {
-                                            push_shared_job(&mut session, channel_id, &st, &window, &m.payout_script, setup.flags & dinero_sv2_codec::sv2::FLAG_JOB_HEIGHT != 0).await?;
-                                            current_shared = Some(st);
-                                        }
+                                    if reward_mode.is_none() {
+                                        // Left from an earlier time as a sharing miner.
+                                        current_shared = None;
                                     }
+                                    reward_mode = Some(m.payout_script.clone());
+                                    // Prepare a shared job immediately so the
+                                    // miner doesn't idle until the next refresh.
+                                    let latest = rx.borrow().clone();
+                                    preparing = latest.map(|bundle| {
+                                        prepare_shared(bundle, channel_id, utreexo_maturity_leaf_height)
+                                    });
                                 } else {
                                     send_share_error(&mut session, channel_id, 0, "bad-payout-script").await?;
                                 }
@@ -1552,10 +1581,14 @@ async fn serve_miner(
                                 if immutable_solo && !m.payout_script.is_empty() && m.payout_script.len()<=10_000 && m.payout_script[0]!=0x6a {
                                     solo_payout=Some(m.payout_script);
                                 }
-                                if let Some(bundle)=current.as_ref().filter(|b|b.orchard.is_some()) {
-                                    current_solo=install_orchard_solo(bundle,solo_payout.as_deref(),immutable_solo,
-                                        channel_id,&mut session,setup.flags & dinero_sv2_codec::sv2::FLAG_JOB_HEIGHT != 0).await?;
-                                }
+                                // Solo work for another payout must not be mined on.
+                                current_solo = None;
+                                let latest = rx.borrow().clone().filter(|b| b.orchard.is_some());
+                                preparing = match latest {
+                                    Some(bundle) => Some(prepare_orchard_solo(bundle, solo_payout.as_deref(),
+                                        immutable_solo && height_enabled, channel_id, &mut session).await?),
+                                    None => None,
+                                };
                             }
                             Err(e) => {
                                 warn!(error = %e, "bad SetRewardMode payload");
@@ -1593,8 +1626,8 @@ async fn serve_miner(
                                     &mut last_sequence_number,
                                     &mut accepted_in_window,
                                     miner_key,
-                                    backends.as_ref(),
-                                    ledger.as_ref(),
+                                    &backends,
+                                    &ledger,
                                     &dedup,
                                 )
                                 .await?;
@@ -1611,8 +1644,8 @@ async fn serve_miner(
                                     &mut last_sequence_number,
                                     &mut accepted_in_window,
                                     &payout_script,
-                                    backends.as_ref(),
-                                    ledger.as_ref(),
+                                    &backends,
+                                    &ledger,
                                     bans.as_ref(),
                                     &window,
                                     &journal,
@@ -1646,8 +1679,8 @@ async fn serve_miner(
                             &mut last_sequence_number,
                             &mut accepted_in_window,
                             miner_key,
-                            backends.as_ref(),
-                            ledger.as_ref(),
+                            &backends,
+                            &ledger,
                             &dedup,
                             utreexo_maturity_leaf_height,
                         )
@@ -1660,33 +1693,81 @@ async fn serve_miner(
     }
 }
 
-async fn install_orchard_solo(
-    bundle: &TemplateBundle,
+type Prepared = (Arc<TemplateBundle>, Option<Arc<SharedTemplate>>);
+
+/// Work being built for one channel, with the template it belongs to. A task of
+/// its own: a session that is busy elsewhere, handing in a block for example,
+/// must not sit on a turn that every miner waits for. Dropping it withdraws the
+/// request.
+struct Preparing(tokio::task::JoinHandle<Prepared>);
+
+impl Preparing {
+    fn start(work: impl std::future::Future<Output = Prepared> + Send + 'static) -> Self {
+        Self(tokio::spawn(work))
+    }
+
+    async fn finished(&mut self) -> Result<Prepared> {
+        (&mut self.0).await.context("building this miner's work")
+    }
+}
+
+impl Drop for Preparing {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn prepare_shared(
+    bundle: Arc<TemplateBundle>,
+    channel_id: u32,
+    utreexo_maturity_leaf_height: u32,
+) -> Preparing {
+    Preparing::start(async move {
+        let job = derive_channel_shared(&bundle, channel_id, utreexo_maturity_leaf_height).await;
+        (bundle, job)
+    })
+}
+
+fn same_context(installed: &TemplateBundle, observed: &TemplateBundle) -> bool {
+    job_generation::is_current_context(
+        installed.backend_epoch,
+        &installed.pt.wire.prev_block_hash,
+        observed.backend_epoch,
+        &observed.pt.wire.prev_block_hash,
+    )
+}
+
+async fn prepare_orchard_solo(
+    bundle: Arc<TemplateBundle>,
     payout: Option<&[u8]>,
     capable: bool,
     channel: u32,
     session: &mut NoiseSession<TcpStream>,
-    height_enabled: bool,
-) -> Result<Option<Arc<SharedTemplate>>> {
-    if !capable || !height_enabled || payout.is_none() {
+) -> Result<Preparing> {
+    let Some(payout) = payout.filter(|_| capable) else {
         send_share_error(session, channel, 0, "solo-upgrade-required").await?;
         anyhow::bail!("Orchard solo requires negotiated immutable payout support");
-    }
-    let Some(origin) = bundle.orchard.as_ref() else {
-        return Ok(None);
     };
     let outputs = vec![CoinbaseOutput {
         value_una: bundle.pt.coinbase_value_una,
-        script_pubkey: payout.unwrap().to_vec(),
+        script_pubkey: payout.to_vec(),
     }];
-    let job =
-        match dinero_sv2_pool::orchard::derive_shared(origin, &bundle.pt, outputs, channel).await {
-            Ok(job) => Arc::new(job),
-            Err(error) => {
-                warn!(%error,channel,"Orchard solo job unavailable");
-                return Ok(None);
-            }
+    Ok(Preparing::start(async move {
+        let job = match bundle.orchard.as_ref() {
+            Some(origin) => Some(orchard_job(origin, &bundle.pt, outputs, channel).await),
+            None => None,
         };
+        (bundle, job)
+    }))
+}
+
+async fn push_orchard_solo(
+    bundle: &TemplateBundle,
+    job: &SharedTemplate,
+    payout: Option<&[u8]>,
+    channel: u32,
+    session: &mut NoiseSession<TcpStream>,
+) -> Result<()> {
     let sealed = job.orchard.as_ref().context("missing solo Orchard owner")?;
     let (prefix, suffix, _) = mapper::split_coinbase_segwit(&job.coinbase_full_hex)?;
     let context = CoinbaseContext {
@@ -1715,7 +1796,7 @@ async fn install_orchard_solo(
         &job.wire,
         channel,
         Some(job.height),
-        payout.unwrap(),
+        payout.context("missing solo payout")?,
     )
     .map_err(|error| anyhow::anyhow!(error))?;
     let prev = SetNewPrevHash {
@@ -1739,7 +1820,28 @@ async fn install_orchard_solo(
             &dinero_sv2_codec::encode_job_height(&job.wire, Some(job.height)),
         )
         .await?;
-    Ok(Some(job))
+    Ok(())
+}
+
+/// One channel's job, built by the node. When that fails the node is asked
+/// again after a while: without work the miner would idle until the next
+/// refresh. Newer work ends this by replacing the task it runs in.
+async fn orchard_job(
+    origin: &dinero_sv2_pool::orchard::Origin,
+    pt: &PoolTemplate,
+    outputs: Vec<CoinbaseOutput>,
+    channel_id: u32,
+) -> Arc<SharedTemplate> {
+    let mut pause = Duration::from_secs(1);
+    loop {
+        match dinero_sv2_pool::orchard::derive_shared(origin, pt, outputs.clone(), channel_id).await
+        {
+            Ok(job) => return Arc::new(job),
+            Err(error) => warn!(%error, channel_id, "Orchard channel job unavailable"),
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_secs(16));
+    }
 }
 
 /// Build THIS channel's shared template from the bundle's PPLNS split:
@@ -1756,20 +1858,7 @@ async fn derive_channel_shared(
 ) -> Option<Arc<SharedTemplate>> {
     let split = bundle.shared_split.as_ref()?;
     if let Some(origin) = &bundle.orchard {
-        return match dinero_sv2_pool::orchard::derive_shared(
-            origin,
-            &bundle.pt,
-            split.clone(),
-            channel_id,
-        )
-        .await
-        {
-            Ok(job) => Some(Arc::new(job)),
-            Err(error) => {
-                warn!(%error, channel_id, "Orchard channel job unavailable");
-                None
-            }
-        };
+        return Some(orchard_job(origin, &bundle.pt, split.clone(), channel_id).await);
     }
     match shared_template::build_shared_template(
         &bundle.pt,
@@ -1918,8 +2007,8 @@ async fn handle_share(
     last_sequence_number: &mut u32,
     accepted_in_window: &mut u64,
     miner_key: MinerKey,
-    backends: &BackendPool,
-    ledger: &Ledger,
+    backends: &Arc<BackendPool>,
+    ledger: &Arc<Ledger>,
     dedup: &Arc<Mutex<ShareDedup>>,
 ) -> Result<()> {
     let share = match decode_submit_shares(payload) {
@@ -2018,6 +2107,24 @@ async fn handle_share(
         return Ok(());
     }
 
+    if meets_block {
+        let block_hex = match immutable.and_then(|job| job.orchard.as_ref()) {
+            Some(origin) => origin.block_hex(&share),
+            None => {
+                let mempool_data: Vec<_> = pt.mempool_txs.iter().map(|t| t.data.clone()).collect();
+                block::assemble_block_hex(&pt.wire, &share, &pt.coinbase_full_hex, &mempool_data)
+            }
+        };
+        hand_in_block(
+            backends,
+            ledger,
+            miner_key,
+            "solo",
+            block_hex,
+            found_block(pt, hash, Vec::new()),
+        );
+    }
+
     ledger.credit_share(miner_key);
     ops::telemetry().record_accepted_share("standard", hex::encode(hash));
     *accepted_in_window += 1;
@@ -2039,70 +2146,64 @@ async fn handle_share(
         )
         .await?;
 
-    if meets_block {
-        let mempool_data: Vec<Vec<u8>> = pt.mempool_txs.iter().map(|t| t.data.clone()).collect();
-        let submitted = if let Some(origin) = immutable.and_then(|job| job.orchard.as_ref()) {
-            backends
-                .submit_found_block(&origin.block_hex(&share)?)
-                .await
-        } else {
-            try_submit_block(
-                &pt.wire,
-                &share,
-                &pt.coinbase_full_hex,
-                &mempool_data,
-                backends,
-            )
-            .await
-        };
-        match submitted {
-            Ok(BlockSubmission::Submitted(SubmitBlockResult::Accepted)) => {
-                info!(
-                    template_id = pt.wire.template_id,
-                    hash = %hex::encode(hash),
-                    "★ block accepted by dinerod"
-                );
-                ledger.credit_block(miner_key);
-                ops::telemetry().record_block("accepted", hex::encode(hash), String::new());
-                stats::blocks().record(stats::FoundBlock {
-                    height: u64::from(pt.height),
-                    hash: hex::encode(hash),
-                    time: stats::now_unix(),
-                    reward_una: pt.coinbase_value_una,
-                    status: "accepted".to_string(),
-                    outputs: Vec::new(),
-                });
-            }
-            Ok(BlockSubmission::Submitted(SubmitBlockResult::Rejected(reason))) => {
-                warn!(
-                    reason,
-                    hash = %hex::encode(hash),
-                    "dinerod rejected our block"
-                );
-                ops::telemetry().record_block("rejected", hex::encode(hash), reason);
-            }
-            Ok(BlockSubmission::Skipped(why)) => {
-                debug!(why, hash = %hex::encode(hash), "block candidate not submitted");
-            }
-            Err(e) => {
-                warn!(error = %e, "submitblock RPC failed");
-                ops::telemetry().record_block("error", hex::encode(hash), e.to_string());
-            }
-        }
-    }
-
     Ok(())
 }
 
-async fn try_submit_block(
-    template: &dinero_sv2_common::NewTemplateDinero,
-    share: &SubmitSharesDinero,
-    coinbase_full_hex: &str,
-    mempool_tx_data: &[Vec<u8>],
-    backends: &BackendPool,
-) -> Result<BlockSubmission> {
-    let block_hex = block::assemble_block_hex(template, share, coinbase_full_hex, mempool_tx_data)?;
-    backends.submit_found_block(&block_hex).await
+fn found_block(
+    pt: &PoolTemplate,
+    hash: [u8; 32],
+    outputs: Vec<(String, u64)>,
+) -> stats::FoundBlock {
+    stats::FoundBlock {
+        height: u64::from(pt.height),
+        hash: hex::encode(hash),
+        time: 0,
+        reward_una: pt.coinbase_value_una,
+        status: "accepted".to_string(),
+        outputs,
+    }
+}
+
+/// Hands a found block to the node in a task of its own, before the miner gets
+/// its answer. The block does not depend on the miner that found it: its line
+/// may be broken by now. And the miner does not have to wait for the node.
+fn hand_in_block(
+    backends: &Arc<BackendPool>,
+    ledger: &Arc<Ledger>,
+    miner_key: MinerKey,
+    kind: &'static str,
+    block_hex: Result<String>,
+    mut found: stats::FoundBlock,
+) {
+    let (backends, ledger) = (backends.clone(), ledger.clone());
+    tokio::spawn(async move {
+        let submitted = match block_hex {
+            Ok(block_hex) => backends.submit_found_block(&block_hex).await,
+            Err(error) => Err(error),
+        };
+        let hash = found.hash.clone();
+        match submitted {
+            Ok(BlockSubmission::Submitted(SubmitBlockResult::Accepted)) => {
+                info!(kind, %hash, height = found.height, outputs = ?found.outputs,
+                    "★ block accepted by dinerod");
+                ledger.credit_block(miner_key);
+                ops::telemetry().record_block("accepted", hash, String::new());
+                found.time = stats::now_unix();
+                stats::blocks().record(found);
+            }
+            Ok(BlockSubmission::Submitted(SubmitBlockResult::Rejected(reason))) => {
+                warn!(kind, reason, %hash, "dinerod rejected our block");
+                ops::telemetry().record_block("rejected", hash, reason);
+            }
+            Ok(BlockSubmission::Skipped(why)) => {
+                debug!(kind, why, %hash, "block candidate not submitted");
+            }
+            Err(error) => {
+                warn!(kind, %error, %hash, "submitblock RPC failed");
+                ops::telemetry().record_block("error", hash, error.to_string());
+            }
+        }
+    });
 }
 
 // =====================================================================
@@ -2123,8 +2224,8 @@ async fn handle_shared_share(
     last_sequence_number: &mut u32,
     accepted_in_window: &mut u64,
     payout_script: &[u8],
-    backends: &BackendPool,
-    ledger: &Ledger,
+    backends: &Arc<BackendPool>,
+    ledger: &Arc<Ledger>,
     bans: &BanList,
     window: &Arc<Mutex<PplnsWindow>>,
     journal: &Arc<Mutex<WindowJournal>>,
@@ -2245,6 +2346,35 @@ async fn handle_shared_share(
         return Ok(());
     }
 
+    if meets_block {
+        let block_hex = match &st.orchard {
+            Some(origin) => origin.block_hex(&share),
+            None => block::assemble_block_hex(
+                &st.wire,
+                &share,
+                &st.coinbase_full_hex,
+                &st.mempool_tx_data,
+            ),
+        };
+        let outputs: Vec<_> = st
+            .outputs
+            .iter()
+            .map(|o| (hex::encode(&o.script_pubkey), o.value_una))
+            .collect();
+        hand_in_block(
+            backends,
+            ledger,
+            miner_key,
+            "shared",
+            block_hex,
+            stats::FoundBlock {
+                height: u64::from(st.height),
+                reward_una: outputs.iter().map(|(_, una)| una).sum(),
+                ..found_block(&bundle.pt, hash, outputs)
+            },
+        );
+    }
+
     // Credit the PPLNS window + journal (amendment 5: SystemTime::now()
     // is fine in the pool binary).
     let weight = share_weight(&share_target);
@@ -2290,65 +2420,6 @@ async fn handle_shared_share(
         )
         .await?;
 
-    if meets_block {
-        let submitted = if let Some(origin) = &st.orchard {
-            backends
-                .submit_found_block(&origin.block_hex(&share)?)
-                .await
-        } else {
-            try_submit_block(
-                &st.wire,
-                &share,
-                &st.coinbase_full_hex,
-                &st.mempool_tx_data,
-                backends,
-            )
-            .await
-        };
-        match submitted {
-            Ok(BlockSubmission::Submitted(SubmitBlockResult::Accepted)) => {
-                info!(
-                    template_id = st.wire.template_id,
-                    hash = %hex::encode(hash),
-                    contributors = st.outputs.len(),
-                    outputs = ?st.outputs.iter()
-                        .map(|o| format!("{}:{}", hex::encode(&o.script_pubkey), o.value_una))
-                        .collect::<Vec<_>>(),
-                    "★ SHARED block ACCEPTED — split across contributors"
-                );
-                ledger.credit_block(miner_key);
-                ops::telemetry().record_block("accepted", hex::encode(hash), String::new());
-                stats::blocks().record(stats::FoundBlock {
-                    height: u64::from(st.height),
-                    hash: hex::encode(hash),
-                    time: stats::now_unix(),
-                    reward_una: st.outputs.iter().map(|o| o.value_una).sum(),
-                    status: "accepted".to_string(),
-                    outputs: st
-                        .outputs
-                        .iter()
-                        .map(|o| (hex::encode(&o.script_pubkey), o.value_una))
-                        .collect(),
-                });
-            }
-            Ok(BlockSubmission::Submitted(SubmitBlockResult::Rejected(reason))) => {
-                warn!(
-                    reason,
-                    hash = %hex::encode(hash),
-                    "dinerod rejected our shared block"
-                );
-                ops::telemetry().record_block("rejected", hex::encode(hash), reason);
-            }
-            Ok(BlockSubmission::Skipped(why)) => {
-                debug!(why, hash = %hex::encode(hash), "block candidate not submitted");
-            }
-            Err(e) => {
-                warn!(error = %e, "submitblock RPC failed (shared)");
-                ops::telemetry().record_block("error", hex::encode(hash), e.to_string());
-            }
-        }
-    }
-
     Ok(())
 }
 
@@ -2366,8 +2437,8 @@ async fn handle_extended_share(
     last_sequence_number: &mut u32,
     accepted_in_window: &mut u64,
     miner_key: MinerKey,
-    backends: &BackendPool,
-    ledger: &Ledger,
+    backends: &Arc<BackendPool>,
+    ledger: &Arc<Ledger>,
     dedup: &Arc<Mutex<ShareDedup>>,
     utreexo_maturity_leaf_height: u32,
 ) -> Result<()> {
@@ -2591,6 +2662,27 @@ async fn handle_extended_share(
         return Ok(());
     }
 
+    if meets_block {
+        // Reassemble the full block (segwit coinbase) for submitblock:
+        //   stripped-coinbase bytes with segwit marker+flag inserted
+        //   after version, and the pool-retained witness bytes inserted
+        //   before the locktime. Then the mempool tx bytes follow.
+        let full_coinbase = block::wrap_stripped_with_segwit_witness(
+            &coinbase_stripped,
+            &pt.coinbase_witness_bytes,
+            &pt.coinbase_suffix,
+        );
+        let mempool_data: Vec<Vec<u8>> = pt.mempool_txs.iter().map(|t| t.data.clone()).collect();
+        hand_in_block(
+            backends,
+            ledger,
+            miner_key,
+            "extended",
+            block::assemble_block_hex_raw(&reconstructed, &share, &full_coinbase, &mempool_data),
+            found_block(pt, hash, Vec::new()),
+        );
+    }
+
     ledger.credit_share(miner_key);
     ops::telemetry().record_accepted_share("extended", hex::encode(hash));
     *accepted_in_window += 1;
@@ -2612,48 +2704,6 @@ async fn handle_extended_share(
             }),
         )
         .await?;
-
-    if meets_block {
-        // Reassemble the full block (segwit coinbase) for submitblock:
-        //   stripped-coinbase bytes with segwit marker+flag inserted
-        //   after version, and the pool-retained witness bytes inserted
-        //   before the locktime. Then the mempool tx bytes follow.
-        let full_coinbase = block::wrap_stripped_with_segwit_witness(
-            &coinbase_stripped,
-            &pt.coinbase_witness_bytes,
-            &pt.coinbase_suffix,
-        );
-        let mempool_data: Vec<Vec<u8>> = pt.mempool_txs.iter().map(|t| t.data.clone()).collect();
-        match block::assemble_block_hex_raw(&reconstructed, &share, &full_coinbase, &mempool_data) {
-            Ok(block_hex) => match backends.submit_found_block(&block_hex).await {
-                Ok(BlockSubmission::Submitted(SubmitBlockResult::Accepted)) => {
-                    info!("★ extended-share block ACCEPTED by dinerod");
-                    ledger.credit_block(miner_key);
-                    ops::telemetry().record_block("accepted", hex::encode(hash), String::new());
-                    stats::blocks().record(stats::FoundBlock {
-                        height: u64::from(pt.height),
-                        hash: hex::encode(hash),
-                        time: stats::now_unix(),
-                        reward_una: pt.coinbase_value_una,
-                        status: "accepted".to_string(),
-                        outputs: Vec::new(),
-                    });
-                }
-                Ok(BlockSubmission::Submitted(SubmitBlockResult::Rejected(reason))) => {
-                    warn!(reason, "dinerod rejected our extended-share block");
-                    ops::telemetry().record_block("rejected", hex::encode(hash), reason);
-                }
-                Ok(BlockSubmission::Skipped(why)) => {
-                    debug!(why, hash = %hex::encode(hash), "block candidate not submitted");
-                }
-                Err(e) => {
-                    ops::telemetry().record_block("error", hex::encode(hash), e.to_string());
-                    warn!(error = %e, "submitblock RPC failed")
-                }
-            },
-            Err(e) => warn!(error = %e, "assemble_block_hex_raw failed"),
-        }
-    }
 
     Ok(())
 }

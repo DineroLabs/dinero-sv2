@@ -327,6 +327,31 @@ impl PoolProcess {
         key_path: &Path,
         stderr_log: PathBuf,
     ) -> Result<Self> {
+        Self::spawn_paced(
+            bind,
+            rpc_url,
+            cookie_path,
+            payout_address,
+            journal_path,
+            key_path,
+            stderr_log,
+            1,
+            2,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_paced(
+        bind: SocketAddr,
+        rpc_url: &str,
+        cookie_path: &Path,
+        payout_address: &str,
+        journal_path: &Path,
+        key_path: &Path,
+        stderr_log: PathBuf,
+        poll_secs: u64,
+        refresh_same_tip_secs: u64,
+    ) -> Result<Self> {
         // Candidate qualification supplies the already-packaged executable.
         // Cargo's binary remains the default for source-level process tests.
         let binary = std::env::var("DINEROPOOL_BIN")
@@ -351,9 +376,9 @@ impl PoolProcess {
             .arg("--state-commitment-height")
             .arg("1")
             .arg("--poll-secs")
-            .arg("1")
+            .arg(poll_secs.to_string())
             .arg("--refresh-same-tip-secs")
-            .arg("2")
+            .arg(refresh_same_tip_secs.to_string())
             .arg("--vardiff-target-seconds")
             .arg("0")
             .arg("--share-leading-bits")
@@ -405,8 +430,7 @@ impl PoolProcess {
     }
 
     /// Last ~4000 bytes of the pool's stderr log — used to surface the
-    /// real rejection reason (`dinerod rejected our shared block:
-    /// <reason>`) when an assertion fails downstream instead of a bare
+    /// real rejection reason (`dinerod rejected our block`) when an assertion fails downstream instead of a bare
     /// timeout.
     fn tail_log(&self) -> String {
         match std::fs::read_to_string(&self.stderr_log) {
@@ -443,6 +467,21 @@ impl MinerConn {
         pool_addr: SocketAddr,
         payout_script: Vec<u8>,
         request_id: u32,
+    ) -> Result<Self> {
+        Self::connect_within(
+            pool_addr,
+            payout_script,
+            request_id,
+            Duration::from_secs(15),
+        )
+        .await
+    }
+
+    async fn connect_within(
+        pool_addr: SocketAddr,
+        payout_script: Vec<u8>,
+        request_id: u32,
+        first_job_within: Duration,
     ) -> Result<Self> {
         let tcp = TcpStream::connect(pool_addr)
             .await
@@ -548,7 +587,7 @@ impl MinerConn {
         // Waiting for `MSG_WINDOW_STATUS` instead guarantees the most
         // recent `NewMiningJob` we've folded into `self.wire` by the time
         // it arrives is the real shared one.
-        conn.wait_for_frame(MSG_WINDOW_STATUS, Duration::from_secs(15))
+        conn.wait_for_frame(MSG_WINDOW_STATUS, first_job_within)
             .await
             .context("waiting for first shared job (WindowStatus)")?;
         Ok(conn)
@@ -2483,5 +2522,243 @@ async fn run_pool_proof_recovery(
         "shielded-state RPC success gap exceeded five seconds: {observed_max_gap:?}"
     );
     eprintln!("pool recovered from injected proof failure: unshield={unshield_id:?}, retained shield {shield_id} in mempool; block {tip}");
+    Ok(())
+}
+
+/// One new job as one miner saw it.
+struct SeenJob {
+    miner: usize,
+    parent: [u8; 32],
+    at: Instant,
+}
+
+/// Every Orchard job is built by the node, one request per miner, and the node
+/// limits how fast it answers. With the pool's default pace, every sharing
+/// miner must still have work for a new block within a few seconds, and nobody
+/// may be left on the old block until the next refresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Orchard node: DINERO_ORCHARD_DAEMON_BIN, DINERO_ORCHARD_CORE_SOURCE"]
+async fn many_shared_miners_all_get_work_for_each_new_block() -> Result<()> {
+    let number = |name: &str, default: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    };
+    let miners = number("DINEROPOOL_LOAD_MINERS", 150) as usize;
+    let other_requests = number("DINEROPOOL_LOAD_OTHER_REQUESTS_PER_SEC", 0);
+    let allowed = Duration::from_secs(number("DINEROPOOL_LOAD_ALLOWED_SECS", 8));
+    let port = number("DINEROPOOL_LOAD_PORT", 29714) as u16;
+    // The height the miners first work on. Not the activation block itself:
+    // the node prepares that one differently, and mainnet is long past it.
+    let first_height = number("DINEROPOOL_LOAD_FIRST_HEIGHT", 103);
+    let blocks = number("DINEROPOOL_LOAD_BLOCKS", 3);
+
+    let daemon = RegtestDaemon::spawn_orchard(port)?;
+    daemon.wait_for_rpc().await?;
+    let rpc = RpcClient::new(
+        daemon.rpc_url.clone(),
+        Auth::Cookie(daemon.cookie_path.display().to_string()),
+    )?;
+    let created = rpc
+        .call_raw("wallet.createhd", serde_json::json!(["loadw", "", false]))
+        .await?;
+    let address = created["first_address"]
+        .as_str()
+        .context("createhd returned no address")?
+        .to_owned();
+    let status = Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/orchard_prefix.py"
+        ))
+        .arg(
+            std::env::var("DINERO_ORCHARD_CORE_SOURCE")
+                .context("set DINERO_ORCHARD_CORE_SOURCE")?,
+        )
+        .arg(&daemon.cookie_path)
+        .arg(&daemon.rpc_url)
+        .arg(&address)
+        .status()?;
+    ensure!(status.success(), "historical prefix failed");
+    for height in 102..first_height {
+        rpc.call_raw("generatetoaddress", serde_json::json!([1, address]))
+            .await
+            .with_context(|| format!("block {height} before the pool starts"))?;
+    }
+    let tip = rpc
+        .call_raw("getblockcount", serde_json::json!([]))
+        .await?
+        .as_u64();
+    ensure!(
+        tip == Some(first_height - 1),
+        "the chain is at {tip:?}, not just below {first_height}"
+    );
+    let rules = rpc
+        .call_raw("getconsensusinfo", serde_json::json!([]))
+        .await?;
+    eprintln!(
+        "the node switches to the Dinero pool at block {}",
+        rules["dinero_shielded_activation_height"]
+    );
+
+    let dir = std::env::temp_dir().join(format!("dinero-sv2-many-miners-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let pool = PoolProcess::spawn_paced(
+        SocketAddr::from(([127, 0, 0, 1], port + 20)),
+        &daemon.rpc_url,
+        &daemon.cookie_path,
+        &address,
+        &dir.join("pplns.jsonl"),
+        &dir.join("pool.key"),
+        dir.join("pool.stderr.log"),
+        2,
+        15,
+    )?;
+    pool.wait_ready().await?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    // Everything else that asks the same node from the same address.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let other = {
+        let (rpc, stop) = (rpc.clone(), stop.clone());
+        tokio::spawn(async move {
+            if other_requests == 0 {
+                return;
+            }
+            let mut tick = tokio::time::interval(Duration::from_micros(1_000_000 / other_requests));
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                tick.tick().await;
+                let rpc = rpc.clone();
+                tokio::spawn(async move {
+                    let _ = rpc.call_raw("getblockcount", serde_json::json!([])).await;
+                });
+            }
+        })
+    };
+
+    // All at once, as after a pool restart.
+    let began = Instant::now();
+    let mut joining = tokio::task::JoinSet::new();
+    for miner in 0..miners {
+        if miner > 0 && miner % 100 == 0 {
+            // macOS queues only 128 new connections.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let bind = pool.bind;
+        joining.spawn(async move {
+            let mut script = payout_script(0xC3);
+            script[2..10].copy_from_slice(&(miner as u64).to_be_bytes());
+            let conn =
+                MinerConn::connect_within(bind, script, miner as u32, Duration::from_secs(60))
+                    .await?;
+            Ok::<_, anyhow::Error>((miner, conn, Instant::now()))
+        });
+    }
+    let mut waits = Vec::new();
+    let mut connected = Vec::new();
+    while let Some(joined) = joining.join_next().await {
+        let (miner, conn, at) = joined??;
+        waits.push(at.duration_since(began));
+        connected.push((miner, conn));
+    }
+    let report = |what: &str, waits: &mut Vec<Duration>| {
+        waits.sort();
+        let at = |share: usize| waits[(waits.len() - 1) * share / 100].as_secs_f64();
+        eprintln!(
+            "{what}: {} miners, half after {:.2} s, 90% after {:.2} s, last after {:.2} s",
+            waits.len(),
+            at(50),
+            at(90),
+            at(100)
+        );
+        *waits.last().expect("at least one miner")
+    };
+    let mut slowest = report("all connect at once", &mut waits);
+
+    let (seen, mut jobs) = tokio::sync::mpsc::unbounded_channel::<SeenJob>();
+    let mut readers = tokio::task::JoinSet::new();
+    for (miner, mut conn) in connected {
+        let seen = seen.clone();
+        readers.spawn(async move {
+            while let Ok(Some(frame)) = conn.session.read_frame().await {
+                if frame.msg_type == MSG_NEW_MINING_JOB {
+                    let Ok(job) = decode_new_template(&frame.payload) else {
+                        break;
+                    };
+                    let _ = seen.send(SeenJob {
+                        miner,
+                        parent: job.prev_block_hash,
+                        at: Instant::now(),
+                    });
+                }
+            }
+        });
+    }
+
+    for round in 1..=blocks {
+        // Let the request allowance recover, as between two real blocks.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let before = rpc
+            .call_raw("getblockcount", serde_json::json!([]))
+            .await?
+            .as_u64();
+        rpc.call_raw("generatetoaddress", serde_json::json!([1, address]))
+            .await
+            .context("a block from outside the pool")?;
+        let mined = Instant::now();
+        let tip = rpc.get_best_block_hash().await?;
+        let after = rpc
+            .call_raw("getblockcount", serde_json::json!([]))
+            .await?
+            .as_u64();
+        ensure!(after > before, "the outside block did not connect");
+        let mut parent: [u8; 32] = hex::decode(&tip)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("tip is not a hash"))?;
+        parent.reverse();
+        let mut first = std::collections::HashMap::new();
+        let deadline = mined + Duration::from_secs(60);
+        while first.len() < miners && Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(left, jobs.recv()).await {
+                Ok(Some(job)) if job.parent == parent => {
+                    first
+                        .entry(job.miner)
+                        .or_insert(job.at.duration_since(mined));
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        ensure!(
+            first.len() == miners,
+            "only {} of {miners} miners ever got work for block {round}",
+            first.len()
+        );
+        let mut waits: Vec<_> = first.into_values().collect();
+        slowest = slowest.max(report(
+            &format!("new block {}", first_height + round - 1),
+            &mut waits,
+        ));
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = other.await;
+
+    let log = std::fs::read_to_string(&pool.stderr_log)?;
+    let refused = log.matches("channel job unavailable").count();
+    let paused = log.matches("no mining-safe backend").count();
+    eprintln!("refused job requests: {refused}; all miners paused by a refused poll: {paused}");
+    eprintln!("pool log: {}", pool.stderr_log.display());
+    ensure!(
+        slowest <= allowed,
+        "a miner waited {:.1} s for work, more than {} s",
+        slowest.as_secs_f64(),
+        allowed.as_secs()
+    );
+    ensure!(
+        paused == 0,
+        "a refused poll paused every miner {paused} time(s)"
+    );
     Ok(())
 }

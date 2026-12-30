@@ -17,6 +17,7 @@ pub mod journal;
 pub mod mapper;
 pub mod mempool;
 pub mod ops;
+pub mod pace;
 pub mod payout;
 pub mod rpc;
 pub mod shared_template;

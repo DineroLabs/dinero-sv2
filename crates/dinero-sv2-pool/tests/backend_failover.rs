@@ -15,7 +15,12 @@ struct FakeState {
     submitted_header_known: bool,
     submit_count: u64,
     submit_delay: Duration,
+    template_delay: Duration,
     reject_submissions: bool,
+    /// Refuse this many further requests of a kind, as a busy node does.
+    busy: std::collections::HashMap<&'static str, u32>,
+    /// Hang up on this many further requests of a kind without an answer.
+    hang_up: std::collections::HashMap<&'static str, u32>,
 }
 
 async fn read_request(stream: &mut TcpStream) -> Value {
@@ -65,6 +70,21 @@ async fn write_response(stream: &mut TcpStream, result: Value, error: Value) {
     stream.write_all(&body).await.unwrap();
 }
 
+/// A real node's two refusals; neither looks at the request itself.
+async fn refuse(stream: &mut TcpStream, status: &str, message: &str) {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": {"code": -32000, "message": message},
+    })
+    .to_string();
+    let reply = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(reply.as_bytes()).await.unwrap();
+}
+
 async fn spawn_backend(
     initial: FakeState,
     timeout: Duration,
@@ -80,6 +100,29 @@ async fn spawn_backend(
             tokio::spawn(async move {
                 let request = read_request(&mut stream).await;
                 let method = request["method"].as_str().unwrap();
+                let (refusals_left, hang_up) = {
+                    let mut state = state.lock().unwrap();
+                    let FakeState { busy, hang_up, .. } = &mut *state;
+                    let mut left = [0, 0];
+                    for (left, counts) in left.iter_mut().zip([busy, hang_up]) {
+                        if let Some(count) = counts.get_mut(method) {
+                            *left = *count;
+                            *count = count.saturating_sub(1);
+                        }
+                    }
+                    (left[0], left[1] > 0)
+                };
+                if hang_up {
+                    return;
+                }
+                if refusals_left > 0 {
+                    if refusals_left % 2 == 0 {
+                        refuse(&mut stream, "429 Too Many Requests", "Rate limit exceeded").await;
+                    } else {
+                        refuse(&mut stream, "503 Service Unavailable", "RPC server busy").await;
+                    }
+                    return;
+                }
                 let snapshot = state.lock().unwrap().clone();
                 match method {
                     "getblockchaininfo" => {
@@ -97,6 +140,7 @@ async fn spawn_backend(
                         .await;
                     }
                     "getblocktemplate" if snapshot.template_ready => {
+                        tokio::time::sleep(snapshot.template_delay).await;
                         write_response(&mut stream, json!({"height": 101}), Value::Null).await;
                     }
                     "getblocktemplate" => {
@@ -168,7 +212,10 @@ fn state(work: &str, hash: &str, ready: bool) -> FakeState {
         submitted_header_known: false,
         submit_count: 0,
         submit_delay: Duration::ZERO,
+        template_delay: Duration::ZERO,
         reject_submissions: false,
+        busy: Default::default(),
+        hang_up: Default::default(),
     }
 }
 
@@ -230,6 +277,8 @@ async fn accepted_block_is_fanned_out_to_every_backend() {
         pool.submit_block(&"00".repeat(128)).await.unwrap(),
         SubmitBlockResult::Accepted
     );
+    // The first acceptance is the answer; the other one gets the block too.
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(first_state.lock().unwrap().submit_count, 1);
     assert_eq!(second_state.lock().unwrap().submit_count, 1);
 }
@@ -368,4 +417,215 @@ async fn a_parent_reselected_after_reorg_can_be_mined_again() {
         BlockSubmission::Submitted(SubmitBlockResult::Accepted)
     );
     assert_eq!(backend.lock().unwrap().submit_count, 2);
+}
+
+// The node can undo our block between two polls: the pool then never sees the
+// other tip, and must not throw away every later block on this parent.
+
+#[tokio::test]
+async fn a_parent_that_is_still_the_tip_after_a_win_can_be_mined_again() {
+    let (backend, client) =
+        spawn_backend(state("100", &"01".repeat(32), true), Duration::from_secs(1)).await;
+    let pool = BackendPool::new(vec![client]).unwrap();
+    pool.select_template("fixture").await.unwrap();
+    assert_eq!(
+        pool.submit_found_block(&block_on(1, 1)).await.unwrap(),
+        BlockSubmission::Submitted(SubmitBlockResult::Accepted)
+    );
+    assert!(matches!(
+        pool.submit_found_block(&block_on(1, 2)).await.unwrap(),
+        BlockSubmission::Skipped(_)
+    ));
+    // Asked after the win, the node still builds on the same parent.
+    pool.select_template("fixture").await.unwrap();
+    assert_eq!(
+        pool.submit_found_block(&block_on(1, 3)).await.unwrap(),
+        BlockSubmission::Submitted(SubmitBlockResult::Accepted)
+    );
+    // Once per answer, not once per candidate.
+    assert!(matches!(
+        pool.submit_found_block(&block_on(1, 4)).await.unwrap(),
+        BlockSubmission::Skipped(_)
+    ));
+    assert_eq!(backend.lock().unwrap().submit_count, 2);
+}
+
+#[tokio::test]
+async fn an_answer_from_before_the_win_does_not_reopen_its_parent() {
+    let (backend, client) =
+        spawn_backend(state("100", &"01".repeat(32), true), Duration::from_secs(2)).await;
+    let pool = BackendPool::new(vec![client]).unwrap();
+    pool.select_template("fixture").await.unwrap();
+    backend.lock().unwrap().template_delay = Duration::from_millis(300);
+    let first_block = block_on(1, 1);
+    let (poll, first) = tokio::join!(pool.select_template("fixture"), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        pool.submit_found_block(&first_block).await
+    });
+    poll.unwrap();
+    assert_eq!(
+        first.unwrap(),
+        BlockSubmission::Submitted(SubmitBlockResult::Accepted)
+    );
+    assert!(matches!(
+        pool.submit_found_block(&block_on(1, 2)).await.unwrap(),
+        BlockSubmission::Skipped(_)
+    ));
+    assert_eq!(backend.lock().unwrap().submit_count, 1);
+}
+
+/// A node that is asked too much answers "busy" without looking at the
+/// request. A found block must be offered again, not thrown away.
+#[tokio::test]
+async fn a_found_block_is_offered_again_to_a_busy_node() {
+    let (backend, client) = spawn_backend(state("100", "tip", true), Duration::from_secs(5)).await;
+    backend.lock().unwrap().record_submitted_block = false;
+    backend.lock().unwrap().busy.insert("submitblock", 3);
+    let pool = BackendPool::new(vec![client]).unwrap();
+
+    let result = pool.submit_found_block(&block_on(0x11, 1)).await;
+
+    assert_eq!(
+        result.unwrap(),
+        BlockSubmission::Submitted(SubmitBlockResult::Accepted)
+    );
+    assert_eq!(backend.lock().unwrap().submit_count, 1);
+}
+
+/// Also when it stays busy for longer than one request may take.
+#[tokio::test]
+async fn a_found_block_outlasts_a_long_busy_spell() {
+    let (backend, client) =
+        spawn_backend(state("100", "tip", true), Duration::from_millis(400)).await;
+    backend.lock().unwrap().record_submitted_block = false;
+    backend.lock().unwrap().busy.insert("submitblock", 12);
+    let pool = BackendPool::new(vec![client]).unwrap();
+
+    let result = pool.submit_found_block(&block_on(0x14, 1)).await;
+
+    assert_eq!(
+        result.unwrap(),
+        BlockSubmission::Submitted(SubmitBlockResult::Accepted)
+    );
+    assert_eq!(backend.lock().unwrap().submit_count, 1);
+}
+
+/// Another node that is down must not keep an accepted block waiting.
+#[tokio::test]
+async fn an_accepted_block_does_not_wait_for_a_node_that_is_down() {
+    let (_backend, client) = spawn_backend(state("100", "tip", true), Duration::from_secs(5)).await;
+    let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = nobody.local_addr().unwrap();
+    drop(nobody);
+    let down = RpcClient::with_timeout(
+        format!("http://{address}"),
+        Auth::UserPass("user".into(), "pass".into()),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let pool = BackendPool::new(vec![Arc::new(down), client]).unwrap();
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        pool.submit_found_block(&block_on(0x15, 1)),
+    )
+    .await
+    .expect("still waiting for the node that is down");
+
+    assert_eq!(
+        result.unwrap(),
+        BlockSubmission::Submitted(SubmitBlockResult::Accepted)
+    );
+}
+
+/// The same for a node that hangs up without an answer, as one with too many
+/// open connections does.
+#[tokio::test]
+async fn a_found_block_is_offered_again_after_a_lost_connection() {
+    let (backend, client) = spawn_backend(state("100", "tip", true), Duration::from_secs(5)).await;
+    backend.lock().unwrap().record_submitted_block = false;
+    backend.lock().unwrap().hang_up.insert("submitblock", 1);
+    let pool = BackendPool::new(vec![client]).unwrap();
+
+    let result = pool.submit_found_block(&block_on(0x12, 1)).await;
+
+    assert_eq!(
+        result.unwrap(),
+        BlockSubmission::Submitted(SubmitBlockResult::Accepted)
+    );
+    assert_eq!(backend.lock().unwrap().submit_count, 1);
+}
+
+/// The node took the block but the answer was lost: it then refuses our second
+/// copy, and that must still count as our block.
+#[tokio::test]
+async fn a_second_copy_refused_after_a_lost_answer_is_still_our_block() {
+    let (backend, client) = spawn_backend(state("100", "tip", true), Duration::from_secs(5)).await;
+    {
+        let mut backend = backend.lock().unwrap();
+        backend.hang_up.insert("submitblock", 1);
+        backend.reject_submissions = true;
+    }
+    let pool = BackendPool::new(vec![client]).unwrap();
+
+    let result = pool.submit_found_block(&block_on(0x13, 1)).await;
+
+    assert_eq!(
+        result.unwrap(),
+        BlockSubmission::Submitted(SubmitBlockResult::Accepted)
+    );
+}
+
+/// One refused poll must not count as "no node", which pauses every miner.
+#[tokio::test]
+async fn a_busy_node_is_asked_again_before_mining_pauses() {
+    let (backend, client) = spawn_backend(state("100", "tip", true), Duration::from_secs(5)).await;
+    {
+        let mut backend = backend.lock().unwrap();
+        backend.busy.insert("getblockchaininfo", 2);
+        backend.busy.insert("getblocktemplate", 1);
+    }
+    let pool = BackendPool::new(vec![client]).unwrap();
+
+    let (lease, _) = pool.select_template("rdin-test").await.unwrap();
+
+    assert_eq!(lease.health.best_hash, "tip");
+}
+
+/// Neither may one connection that breaks off.
+#[tokio::test]
+async fn a_poll_that_breaks_off_is_repeated_before_mining_pauses() {
+    let (backend, client) = spawn_backend(state("100", "tip", true), Duration::from_secs(5)).await;
+    {
+        let mut backend = backend.lock().unwrap();
+        backend.hang_up.insert("getblockchaininfo", 1);
+        backend.hang_up.insert("getblocktemplate", 2);
+    }
+    let pool = BackendPool::new(vec![client]).unwrap();
+
+    let (lease, _) = pool.select_template("rdin-test").await.unwrap();
+
+    assert_eq!(lease.health.best_hash, "tip");
+}
+
+/// A node that stays busy is reported in the end; nothing waits forever.
+#[tokio::test]
+async fn a_node_that_stays_busy_is_reported() {
+    let (backend, client) = spawn_backend(state("100", "tip", true), Duration::from_secs(1)).await;
+    backend
+        .lock()
+        .unwrap()
+        .busy
+        .insert("getblockchaininfo", 1000);
+    let pool = BackendPool::new(vec![client]).unwrap();
+
+    let started = std::time::Instant::now();
+    let answer = tokio::time::timeout(Duration::from_secs(10), pool.select_template("rdin-test"));
+    let error = match answer.await.expect("still waiting for a busy node") {
+        Ok(_) => panic!("a busy node was used"),
+        Err(error) => error.to_string(),
+    };
+
+    assert!(error.contains("busy"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(4));
 }

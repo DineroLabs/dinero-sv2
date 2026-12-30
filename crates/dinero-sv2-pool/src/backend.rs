@@ -5,13 +5,14 @@
 //! gated `getblocktemplate`, which rejects IBD, safe-mode and active/header-tip
 //! mismatch states before the pool hands its work to miners.
 
-use crate::rpc::{RpcClient, SubmitBlockResult};
+use crate::rpc::{connection_lost, NodeBusy, RpcClient, SubmitBlockResult};
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,13 +85,23 @@ pub enum BlockSubmission {
 /// matters in practice; a few more cover a burst of quick blocks.
 const ACCEPTED_PARENTS_KEPT: usize = 16;
 
+/// How long a found block is offered again to a node that is busy or drops the
+/// connection without an answer. After that the next block is usually there.
+const RESUBMIT_FOR: Duration = Duration::from_secs(60);
+
 /// Parents with a block submission in flight, and parents a block of ours
-/// was already accepted on.
+/// was already accepted on, with the moment of that acceptance.
 #[derive(Default)]
 struct SubmitGate {
     selected_parent: Option<[u8; 32]>,
     in_flight: HashSet<[u8; 32]>,
-    accepted: VecDeque<[u8; 32]>,
+    accepted: VecDeque<([u8; 32], Instant)>,
+}
+
+impl SubmitGate {
+    fn won(&self, parent: &[u8; 32]) -> bool {
+        self.accepted.iter().any(|(won, _)| won == parent)
+    }
 }
 
 /// Holds a parent's in-flight slot; dropping it frees the slot even if the
@@ -103,11 +114,11 @@ struct SubmitPermit<'a> {
 impl SubmitPermit<'_> {
     fn record_accepted(&self) {
         let mut gate = self.gate.lock().unwrap();
-        if !gate.accepted.contains(&self.parent) {
+        if !gate.won(&self.parent) {
             if gate.accepted.len() == ACCEPTED_PARENTS_KEPT {
                 gate.accepted.pop_front();
             }
-            gate.accepted.push_back(self.parent);
+            gate.accepted.push_back((self.parent, Instant::now()));
         }
     }
 }
@@ -151,6 +162,7 @@ impl BackendPool {
     /// select the greatest-work result. On equal work, retain the current
     /// backend to prevent oscillation; otherwise use stable CLI order.
     pub async fn select_template(&self, payout: &str) -> Result<(BackendLease, Value)> {
+        let asked = Instant::now();
         let mut probes = JoinSet::new();
         for (index, client) in self.clients.iter().cloned().enumerate() {
             let payout = payout.to_owned();
@@ -203,16 +215,17 @@ impl BackendPool {
 
         // A parent which becomes selected again after a reorg starts a new
         // mining race. Remembering an earlier win must not suppress it forever.
+        // The same holds for a parent that is still the tip in an answer the
+        // node gave after the win: our block was undone between two polls.
         // Health hashes are display-order; header parents are raw-byte order.
         if let Ok(mut parent) = hex::decode(&health.best_hash) {
             if parent.len() == 32 {
                 parent.reverse();
                 let parent: [u8; 32] = parent.try_into().expect("checked parent length");
                 let mut gate = self.submit_gate.lock().expect("submission gate mutex");
-                if gate.selected_parent != Some(parent) {
-                    gate.accepted.retain(|accepted| *accepted != parent);
-                    gate.selected_parent = Some(parent);
-                }
+                let reselected = gate.selected_parent.replace(parent) != Some(parent);
+                gate.accepted
+                    .retain(|(won, at)| *won != parent || !(reselected || *at < asked));
             }
         }
 
@@ -235,7 +248,7 @@ impl BackendPool {
         let parent = block_parent(block_hex)?;
         let permit = {
             let mut gate = self.submit_gate.lock().unwrap();
-            if gate.accepted.contains(&parent) {
+            if gate.won(&parent) {
                 return Ok(BlockSubmission::Skipped(
                     "a block on this parent was already accepted",
                 ));
@@ -268,36 +281,46 @@ impl BackendPool {
             let block_hex = block_hex.to_owned();
             let hashes = hash_candidates.clone();
             submits.spawn(async move {
-                match client.submit_block(&block_hex).await {
-                    ok @ Ok(SubmitBlockResult::Accepted) => ok,
-                    Ok(SubmitBlockResult::Rejected(reason)) => {
-                        Ok(SubmitBlockResult::Rejected(reason))
+                let started = Instant::now();
+                let mut lost_an_answer = false;
+                loop {
+                    let answer = client.submit_block(&block_hex).await;
+                    match &answer {
+                        Ok(SubmitBlockResult::Accepted) => return answer,
+                        Ok(SubmitBlockResult::Rejected(_)) if !lost_an_answer => return answer,
+                        // Without an answer the node may still have taken the
+                        // block, and may then refuse our second copy of it.
+                        _ => {}
                     }
-                    Err(submit_error) => {
-                        for hash in &hashes {
-                            if client.has_block(hash).await {
-                                return Ok(SubmitBlockResult::Accepted);
-                            }
+                    for hash in &hashes {
+                        if client.has_block(hash).await {
+                            return Ok(SubmitBlockResult::Accepted);
                         }
-                        Err(submit_error)
                     }
+                    let lost = answer.as_ref().is_err_and(connection_lost);
+                    let busy = answer.as_ref().is_err_and(|error| error.is::<NodeBusy>());
+                    if !(lost || busy) || started.elapsed() > RESUBMIT_FOR {
+                        return answer;
+                    }
+                    lost_an_answer |= lost;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             });
         }
 
-        let mut accepted = false;
         let mut rejections = Vec::new();
         let mut errors = Vec::new();
         while let Some(result) = submits.join_next().await {
             match result {
-                Ok(Ok(SubmitBlockResult::Accepted)) => accepted = true,
+                Ok(Ok(SubmitBlockResult::Accepted)) => {
+                    // The others get it too, but nobody has to wait for them.
+                    submits.detach_all();
+                    return Ok(SubmitBlockResult::Accepted);
+                }
                 Ok(Ok(SubmitBlockResult::Rejected(reason))) => rejections.push(reason),
                 Ok(Err(e)) => errors.push(e.to_string()),
                 Err(e) => errors.push(format!("submit task failed: {e}")),
             }
-        }
-        if accepted {
-            return Ok(SubmitBlockResult::Accepted);
         }
         if !rejections.is_empty() {
             return Ok(SubmitBlockResult::Rejected(rejections.join("; ")));
