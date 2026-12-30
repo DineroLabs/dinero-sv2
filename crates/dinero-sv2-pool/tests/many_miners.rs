@@ -803,6 +803,8 @@ async fn a_block_counts_even_if_its_finder_is_gone() -> Result<()> {
         // Closing breaks the line off at once instead of saying goodbye.
         #[allow(deprecated)]
         line.set_linger(Some(Duration::ZERO))?;
+        // What the system still holds back is lost then, so let it hold nothing.
+        line.set_nodelay(true)?;
         let mut miner = Miner::open_on(line, number, 1).await?;
         let parent = node.lock().unwrap().tip();
         tokio::time::timeout(Duration::from_secs(10), async {

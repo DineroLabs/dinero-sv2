@@ -389,8 +389,10 @@ async fn write_u24_prefixed<W: AsyncWrite + Unpin>(w: &mut W, data: &[u8]) -> Re
     if data.len() > U24_MAX {
         bail!("message too long for u24 prefix: {}", data.len());
     }
-    w.write_all(&u24_le(data.len() as u32)).await?;
-    w.write_all(data).await?;
+    let mut message = Vec::with_capacity(3 + data.len());
+    message.extend_from_slice(&u24_le(data.len() as u32));
+    message.extend_from_slice(data);
+    w.write_all(&message).await?;
     w.flush().await?;
     Ok(())
 }
@@ -680,5 +682,37 @@ mod tests {
         assert_eq!(read_all(&[0, 0, 0]).await.unwrap(), Some(vec![]));
         assert!(read_all(&[2, 0, 0, 7]).await.is_err());
         assert!(read_all(&[2, 0, 0]).await.is_err());
+    }
+
+    /// Sent in parts, the rest would wait on the network until the other side
+    /// has confirmed the first part.
+    #[tokio::test]
+    async fn a_message_leaves_in_one_piece() {
+        struct Line(Vec<Vec<u8>>);
+        impl AsyncWrite for Line {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                bytes: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                self.0.push(bytes.to_vec());
+                std::task::Poll::Ready(Ok(bytes.len()))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let mut line = Line(Vec::new());
+        write_u24_prefixed(&mut line, &[7, 8]).await.unwrap();
+        assert_eq!(line.0, [vec![2, 0, 0, 7, 8]]);
     }
 }
