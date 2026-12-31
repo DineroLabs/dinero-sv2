@@ -10,6 +10,7 @@ description = "Shared CLI UX for the Dinero miners: address validation, config, 
 
 [dependencies]
 bech32     = { workspace = true }
+clap       = { workspace = true }
 dirs       = { workspace = true }
 hex        = { workspace = true }
 serde      = { workspace = true }

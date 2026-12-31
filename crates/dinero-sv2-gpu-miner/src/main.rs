@@ -351,9 +351,12 @@ struct Args {
     #[arg(long, requires = "backup_server_pubkey")]
     backup_pool: Option<String>,
 
-    /// Expected Noise public key for --backup-pool. Never learned from a P2P peer.
-    #[arg(long, requires = "backup_pool")]
+    /// Expected Noise key for --backup-pool or --backup-pool-node.
+    #[arg(long)]
     backup_server_pubkey: Option<String>,
+
+    #[command(flatten)]
+    discovery: dinero_miner_ux::discovery::DiscoveryArgs,
 
     #[arg(long, default_value_t = 0)]
     max_blocks: u64,
@@ -413,6 +416,17 @@ fn main() -> Result<()> {
 
 async fn async_main() -> Result<()> {
     let args = Args::parse();
+    let discovery = args
+        .discovery
+        .policy(
+            args.server_pubkey.as_deref(),
+            args.backup_server_pubkey.as_deref(),
+            args.pool.is_some() || args.backup_pool.is_some(),
+        )
+        .map_err(anyhow::Error::msg)?;
+    if discovery.is_none() && args.backup_server_pubkey.is_some() && args.backup_pool.is_none() {
+        bail!("provide a backup pool for the backup Noise key");
+    }
 
     // ---- Config precedence: flags > saved file > built-in defaults ----
     let flags = args_to_flags(&args);
@@ -476,9 +490,22 @@ async fn async_main() -> Result<()> {
     }
     validate_reward_payout(reward_mode, &payout_script)?;
 
-    let pool = effective.pool.clone();
-    validate_pool_endpoint(&pool)?;
-    let pinned = parse_server_pubkey(effective.server_pubkey.as_deref())?;
+    // Discovery never inherits the saved or default endpoint/key.
+    let (pool, pinned) = if discovery.is_some() {
+        (
+            format!(
+                "p2p:{}",
+                args.discovery.pool_node.as_deref().unwrap_or_default()
+            ),
+            parse_server_pubkey(args.server_pubkey.as_deref())?,
+        )
+    } else {
+        validate_pool_endpoint(&effective.pool)?;
+        (
+            effective.pool.clone(),
+            parse_server_pubkey(effective.server_pubkey.as_deref())?,
+        )
+    };
     if pinned.is_none() {
         eprintln!(
             "warning: no server pubkey configured for pool {pool} — connection is unpinned (trust-on-first-use)"
@@ -488,7 +515,7 @@ async fn async_main() -> Result<()> {
     let reward_address = resolved_address
         .clone()
         .unwrap_or_else(|| "custom payout script".to_string());
-    if !args.no_save {
+    if !args.no_save && discovery.is_none() {
         save_config(&config_path, &file, &args, resolved_address);
     }
 
@@ -578,19 +605,54 @@ async fn async_main() -> Result<()> {
     if let Some(host) = &args.backup_pool {
         validate_pool_endpoint(host)?;
     }
-    let can_switch = backup_enabled(
-        &pool,
-        pinned.as_ref(),
-        args.backup_pool.as_deref(),
-        backup_pin.as_ref(),
-    )
-    .map_err(anyhow::Error::msg)?
-        && args.reconnect_secs != 0;
-    let secondary = args.backup_pool.as_deref().unwrap_or_default();
+    let can_switch = if let Some(policy) = &discovery {
+        policy.has_backup()
+    } else {
+        backup_enabled(
+            &pool,
+            pinned.as_ref(),
+            args.backup_pool.as_deref(),
+            backup_pin.as_ref(),
+        )
+        .map_err(anyhow::Error::msg)?
+    } && args.reconnect_secs != 0;
+    let secondary = args
+        .backup_pool
+        .as_deref()
+        .or(args.discovery.backup_pool_node.as_deref())
+        .unwrap_or_default();
     let mut backup = false;
     let mut blocks_found: u64 = 0;
     loop {
-        let (endpoint, key) = if backup {
+        let discovered;
+        let (endpoint, key) = if let Some(policy) = &discovery {
+            match policy.resolve(backup) {
+                Ok(route) => {
+                    backup = route.backup;
+                    discovered = route.endpoint.to_string();
+                    let approved = if backup {
+                        backup_pin.as_ref()
+                    } else {
+                        pinned.as_ref()
+                    };
+                    let required = approved.context("missing approved Noise key")?;
+                    emitter.emit("pool_discovered",&serde_json::json!({"pool":discovered,"backup":backup,"fee_bps":route.fee_bps}));
+                    (discovered.as_str(), Some(required))
+                }
+                Err(reason) => {
+                    if args.reconnect_secs == 0 {
+                        bail!("{reason}");
+                    }
+                    eprintln!("Waiting for discovery: {reason}");
+                    emitter.emit(
+                        "reconnect_wait",
+                        &serde_json::json!({"seconds":args.reconnect_secs,"reason":reason}),
+                    );
+                    sleep(Duration::from_secs(args.reconnect_secs)).await;
+                    continue;
+                }
+            }
+        } else if backup {
             (secondary, backup_pin.as_ref())
         } else {
             (pool.as_str(), pinned.as_ref())
@@ -825,7 +887,16 @@ async fn run_session(
     let setup_channel = async {
         // `connect(&str)` resolves the hostname per attempt, so a pool DNS
         // repoint takes effect at the next reconnect without a restart.
-        let tcp = TcpStream::connect(pool).await.context("connect")?;
+        let tcp = if args.discovery.service_directory.is_some() {
+            TcpStream::connect(
+                pool.parse::<std::net::SocketAddr>()
+                    .context("numeric pool socket required")?,
+            )
+            .await
+        } else {
+            TcpStream::connect(pool).await
+        }
+        .context("connect")?;
         let session = NoiseSession::initiate_nx(tcp, pinned)
             .await
             .context("noise handshake")?;
@@ -2221,4 +2292,33 @@ mod reward_mode_tests {
         assert_eq!(choose_mode(false, true, false, false), HumanV1);
         assert_eq!(choose_mode(false, true, false, true), Fx);
     }
+}
+
+#[test]
+fn discovery_cli_requires_explicit_key_and_fee_and_no_static_endpoint() {
+    let node = "a".repeat(40);
+    let key = "b".repeat(64);
+    let mut cli = vec![
+        "m",
+        "--service-directory",
+        "test.json",
+        "--pool-node",
+        &node,
+    ];
+    assert!(Args::try_parse_from(&cli).is_err());
+    cli.extend(["--server-pubkey", &key, "--max-pool-fee-bps", "150"]);
+    let parsed = Args::try_parse_from(&cli).unwrap();
+    assert!(parsed
+        .discovery
+        .policy(parsed.server_pubkey.as_deref(), None, false)
+        .unwrap()
+        .is_some());
+    let other = "c".repeat(40);
+    let pin = "d".repeat(64);
+    cli.extend(["--backup-pool-node", &other]);
+    assert!(Args::try_parse_from(&cli).is_err());
+    cli.extend(["--backup-server-pubkey", &pin]);
+    assert!(Args::try_parse_from(&cli).is_ok());
+    cli.extend(["--pool", "ignored.example:4444"]);
+    assert!(Args::try_parse_from(&cli).is_err());
 }

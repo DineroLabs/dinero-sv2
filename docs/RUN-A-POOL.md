@@ -104,6 +104,43 @@ Publish the key somewhere miners can check it against. Without
 warning: no server pubkey configured for pool your.host:4444 — connection is unpinned (trust-on-first-use)
 ```
 
+### Discover a pool through Dinero peers
+
+An upgraded `dinerod` can advertise the pool under its persistent node identity.
+Run the pool on the same public IP, then set `p2p.pool_key` to the lowercase
+Noise **public** key printed above, `p2p.pool_port` to the reachable SV2 port
+and `p2p.pool_fee_bps` to your actual fee in `dinero.conf`. Restart the daemon.
+Its P2P address must pass dial-back verification. No pool hostname or IP is
+needed in the miner settings. Publication reveals your public socket to peers.
+
+Run `dinero-cli services.list` locally. Compare the full 40-character node ID
+and 64-character Noise public key with the operator through an independent
+channel. Use only your own mainnet daemon's private snapshot. The daemon
+verifies the signed announcements. The miner checks the approved identity,
+key, public address, declared fee and expiration at each connection, then
+checks the actual Noise key during the handshake.
+
+```sh
+dinero-sv2-miner --address "$PAYOUT_ADDRESS" \
+  --service-directory "$DATADIR/p2p-services-v1.json" \
+  --pool-node "$PRIMARY_NODE" --server-pubkey "$PRIMARY_KEY" --max-pool-fee-bps 100 \
+  --backup-pool-node "$BACKUP_NODE" --backup-server-pubkey "$BACKUP_KEY" \
+  --backup-max-pool-fee-bps 150
+```
+
+The example accepts declared fees up to 1% and 1.5% respectively. Declarations
+cannot guarantee actual fees or payment. Both CPU and GPU miners support these
+flags. Remove all backup options for a single pool. The backup cap defaults
+to the primary cap if omitted. Use distinct operators, Noise keys and sockets.
+Each pool maintains its own PPLNS window.
+
+Discovery ignores saved or built-in pool endpoints and never writes a discovered
+address to the miner configuration. Do not mix it with `--pool` or `--backup-pool`.
+On disconnect or a stalled job with a backup enabled, the miner retries with the
+other approved pool if available. It waits when no match remains. Set
+`--reconnect-secs 0` for a single attempt. Expiry applies at connection time.
+Keep your local daemon online to receive new announcements.
+
 ## 4. Watch it
 
 ```sh
