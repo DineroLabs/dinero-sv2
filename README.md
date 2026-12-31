@@ -11,32 +11,43 @@ future pool operators, TP processes running beside `dinerod`, tests.
 
 ## Mine in one minute
 
-Install with one pasted command, then launch directly with your Dinero reward
-address. No node, configuration file, or chain sync is required.
-
-**macOS / Linux / Chromebook:**
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/DineroLabs/dinero-sv2/main/scripts/install.sh | sh
-```
+You need a computer and a Dinero address that begins with `din1p` (in your
+Dinero wallet under Receive). No node, configuration file, or chain sync is
+required. Paste one line; it installs the miner and starts it:
 
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/DineroLabs/dinero-sv2/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/DineroLabs/dinero-sv2/main/scripts/install.ps1 | iex; & "$env:LOCALAPPDATA\DineroMiner\bin\dinero-miner.exe"
 ```
 
-Then start shared CPU mining on macOS or Linux (replace the placeholder with
-your own complete `din1p…` reward address):
+**macOS / Linux / Chromebook (Terminal):**
 
 ```sh
-cd "$HOME/.local/bin" && ./dinero-miner --address "YOUR_DIN1_ADDRESS" --reward-mode shared --threads 2
+curl -fsSL https://raw.githubusercontent.com/DineroLabs/dinero-sv2/main/scripts/install.sh | sh && ~/.local/bin/dinero-miner
 ```
 
-On Windows PowerShell:
+The miner asks for your address. Paste it, press Enter, and you are mining in
+the Dinero pool. The same line updates an older miner. To start again later:
 
 ```powershell
-cd "$env:LOCALAPPDATA\DineroMiner\bin"; .\dinero-miner.exe --address "YOUR_DIN1_ADDRESS" --reward-mode shared --threads 2
+& "$env:LOCALAPPDATA\DineroMiner\bin\dinero-miner.exe"
+```
+
+```sh
+~/.local/bin/dinero-miner
+```
+
+To mine with the graphics card, use `install-gpu.ps1` with
+`dinero-gpu-miner.exe`, or `install-gpu.sh` with `dinero-gpu-miner`, in the
+same lines. It uses Metal on macOS and OpenCL on Windows and x86_64 Linux.
+Linux may first need `sudo apt install -y ocl-icd-libopencl1` and the graphics
+card's driver.
+
+Everything can also be given on the command line, for example:
+
+```sh
+~/.local/bin/dinero-miner --address "YOUR_DIN1_ADDRESS" --reward-mode shared --threads 2
 ```
 
 `--threads 2` uses two CPU threads; choose a different positive number for
@@ -62,9 +73,6 @@ The `--max-blocks` option and machine JSON `blocks_found` field retain their
 legacy names for compatibility; both count local block-target hits, not
 blocks accepted by the node.
 
-Running `dinero-miner` without `--address` remains supported and prompts for a
-reward address interactively.
-
 No node in either reward mode: the pool's node serves templates.
 `shared` = PPLNS split; `solo` = miner-owned coinbase via the pool
 (whole reward if your hash wins).
@@ -74,18 +82,14 @@ Your address is validated up front and saved to
 Enter-to-reuse. Flags > config file > built-in defaults, so `--pool`,
 `--server-pubkey`, `--reward-mode`, and `--threads` all override.
 
-**Chromebook:** enable Linux (Settings → Advanced → Developers →
-"Linux development environment"), open the Terminal app, and paste the
-same Linux one-liner.
+**Chromebook:** turn on Linux (Settings → About ChromeOS → Developers →
+"Linux development environment" → Set up), open the Terminal app, and paste
+the same Linux line. It mines with the processor only.
 
 > **Behavior change in `miner-v0.1.0`:** an unspecified `--reward-mode`
 > now resolves to `shared` (it used to default to `solo`). Pass
 > `--reward-mode solo` explicitly to keep miner-owned all-or-nothing
 > coinbases.
-
-Current public releases ship the CPU miner (`dinero-miner`). The GPU worker
-(`dinero-sv2-gpu-miner`, Metal/OpenCL) has the same interactive UX and
-builds from source today; prebuilt GPU release binaries come later.
 
 ## What's in here
 
