@@ -1,0 +1,65 @@
+name: installers
+
+# Runs the miner installers of this branch on fresh systems, as a new user
+# would, and once more with api.github.com out of reach. Only the version is
+# printed; nothing is mined.
+on:
+  pull_request:
+    paths:
+      - 'scripts/install.sh'
+      - 'scripts/install-gpu.sh'
+      - 'scripts/install.ps1'
+      - 'scripts/install-gpu.ps1'
+      - '.github/workflows/installers.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:12', 'ubuntu:22.04', 'ubuntu:24.04']
+        api: [reachable, blocked]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install and start
+        run: |
+          block=""
+          if [ "${{ matrix.api }}" = blocked ]; then block="--add-host api.github.com:127.0.0.1"; fi
+          docker run --rm $block -v "$PWD/scripts:/scripts:ro" ${{ matrix.image }} sh -ec '
+            (apt-get update && apt-get install -y curl ocl-icd-libopencl1) >/dev/null 2>&1
+            if curl -fsS -m 10 -o /dev/null https://api.github.com/zen; then echo "api: answers"; else echo "api: no answer"; fi
+            sh < /scripts/install.sh
+            ~/.local/bin/dinero-miner --version
+            sh < /scripts/install-gpu.sh
+            ~/.local/bin/dinero-gpu-miner --version'
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [reachable, blocked]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install and start with Windows PowerShell
+        shell: powershell
+        run: |
+          if ("${{ matrix.api }}" -eq "blocked") {
+            Add-Content "$env:SystemRoot\System32\drivers\etc\hosts" "`n127.0.0.1 api.github.com"
+            ipconfig /flushdns | Out-Null
+          }
+          try { Invoke-RestMethod https://api.github.com/zen | Out-Null; "api: answers" } catch { "api: no answer" }
+          foreach ($name in @("install", "install-gpu")) {
+            Get-Content -Raw "scripts\$name.ps1" | Invoke-Expression
+          }
+          foreach ($name in @("dinero-miner", "dinero-gpu-miner")) {
+            & "$env:LOCALAPPDATA\DineroMiner\bin\$name.exe" --version
+            if ($LASTEXITCODE -ne 0) { throw "$name did not start" }
+          }

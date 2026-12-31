@@ -11,8 +11,12 @@ case "$(uname -s)-$(uname -m)" in
   Linux-aarch64) T="aarch64-unknown-linux-gnu" ;;
   *) echo "unsupported platform: $(uname -s)-$(uname -m)"; exit 1 ;;
 esac
-TAG="${DINERO_MINER_VERSION:-$(curl -fsSL https://api.github.com/repos/$REPO/releases | \
+TAG="${DINERO_MINER_VERSION:-$(curl -fsSL https://api.github.com/repos/$REPO/releases 2>/dev/null | \
   grep -o '"tag_name": *"miner-v[^"]*"' | head -1 | cut -d'"' -f4)}"
+# GitHub limits API requests per internet address, which several people may
+# share. The release page has no such limit, so ask it when the API refuses.
+[ -n "$TAG" ] || TAG=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" | \
+  sed -n 's|.*/tag/\(miner-v[^/]*\)$|\1|p')
 [ -n "$TAG" ] || { echo "no miner release found"; exit 1; }
 BASE="https://github.com/$REPO/releases/download/$TAG"
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
