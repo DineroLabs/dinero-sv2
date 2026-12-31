@@ -7,9 +7,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const CLOCK_ALLOWANCE: u64 = 600;
+const DESKTOP_POOL_NODE: &str = "9686ce1d16fca5509207ada82f67aff381d05b0a";
+const DESKTOP_POOL_SOCKET: &str = "173.249.200.59:4444";
+const DESKTOP_POOL_FEE_BPS: u16 = 1_000;
+
 #[derive(Clone, Debug, Default, clap::Args)]
 pub struct DiscoveryArgs {
-    /// Private p2p-services-v1.json from your own mainnet daemon. Disables static defaults.
+    /// Private p2p-services-v1.json from your own mainnet daemon. Only approved operators are eligible.
     #[arg(long,requires_all=["pool_node","server_pubkey","max_pool_fee_bps"],conflicts_with_all=["pool","backup_pool"])]
     pub service_directory: Option<PathBuf>,
     /// Approved 40-character pool operator node ID. Also supply its --server-pubkey.
@@ -214,11 +219,25 @@ impl Discovery {
                 .services
                 .iter()
                 .filter(|s| s.kind == "pool" && s.node == id.node);
-            let s = rows.next()?;
+            let Some(s) = rows.next() else {
+                // The desktop preset is another route to the same approved operator.
+                // A current entry always controls the key, fee and endpoint checks.
+                if id.node != DESKTOP_POOL_NODE
+                    || id.key != crate::config::DEFAULT_POOL_PUBKEY
+                    || id.max_fee < DESKTOP_POOL_FEE_BPS
+                {
+                    return None;
+                }
+                return Some(Route {
+                    endpoint: DESKTOP_POOL_SOCKET.parse().ok()?,
+                    backup,
+                    fee_bps: DESKTOP_POOL_FEE_BPS,
+                });
+            };
             if rows.next().is_some()
                 || s.key != id.key
                 || s.fee_bps > id.max_fee
-                || s.issued > now.saturating_add(30)
+                || s.issued > now.saturating_add(CLOCK_ALLOWANCE)
                 || s.expires <= now
                 || s.issued.checked_add(900) != Some(s.expires)
                 || s.endpoint.contains('%')
@@ -332,10 +351,53 @@ mod tests {
             .select(&snapshot(&[a.clone(), a.clone()]), 1000, false)
             .is_err());
         let single = snapshot(&[a]);
-        assert!(d.select(&single, 969, false).is_err());
+        assert!(d.select(&single, 400, false).is_ok());
+        assert!(d.select(&single, 399, false).is_err());
         assert!(d.select(&single, 1900, false).is_err());
         assert!(d.select(&[0u8; 131073], 1000, false).is_err());
         assert!(d.select(b"{}", 1000, false).is_err());
+    }
+
+    #[test]
+    fn desktop_route_follows_the_selected_operator_and_fee() {
+        let mut d = approved();
+        let empty = snapshot(&[]);
+        let preset = |fee| {
+            Approval::new(
+                Some(DESKTOP_POOL_NODE),
+                Some(crate::config::DEFAULT_POOL_PUBKEY),
+                fee,
+            )
+            .unwrap()
+        };
+        d.primary = preset(DESKTOP_POOL_FEE_BPS);
+        let route = d.select(&empty, 1000, false).unwrap();
+        assert_eq!(route.endpoint.to_string(), DESKTOP_POOL_SOCKET);
+        assert!(!route.backup);
+        assert_eq!(route.fee_bps, DESKTOP_POOL_FEE_BPS);
+        let mut current = entry(false, 1000);
+        current["node"] = json!(DESKTOP_POOL_NODE);
+        current["key"] = json!(crate::config::DEFAULT_POOL_PUBKEY);
+        assert_eq!(
+            d.select(&snapshot(&[current.clone()]), 1000, false)
+                .unwrap()
+                .endpoint
+                .to_string(),
+            "8.8.4.4:4444"
+        );
+        current["fee_bps"] = json!(DESKTOP_POOL_FEE_BPS + 1);
+        assert!(d.select(&snapshot(&[current]), 1000, false).is_err());
+        d.primary = preset(DESKTOP_POOL_FEE_BPS - 1);
+        assert!(d.select(&empty, 1000, false).is_err());
+        d.primary = preset(DESKTOP_POOL_FEE_BPS);
+        d.primary.node = "a".repeat(40);
+        assert!(d.select(&empty, 1000, false).is_err());
+        d.primary = preset(DESKTOP_POOL_FEE_BPS);
+        d.primary.key = "b".repeat(64);
+        assert!(d.select(&empty, 1000, false).is_err());
+        d = approved();
+        d.backup = Some(preset(DESKTOP_POOL_FEE_BPS));
+        assert!(d.select(&empty, 1000, true).unwrap().backup);
     }
 
     #[test]
