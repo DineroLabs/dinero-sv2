@@ -61,12 +61,12 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             ext: ""
             package: dinero-sv2-miner
             bin: dinero-sv2-miner
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             ext: ""
             package: dinero-sv2-miner
             bin: dinero-sv2-miner
@@ -87,13 +87,13 @@ jobs:
             package: dinero-sv2-miner
             bin: dinero-sv2-miner
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             ext: ""
             package: dinero-sv2-gpu-miner
             bin: dinero-sv2-gpu-miner
             gpu: true
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             ext: ""
             package: dinero-sv2-gpu-miner
             bin: dinero-sv2-gpu-miner
