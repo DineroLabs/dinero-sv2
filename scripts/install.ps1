@@ -8,9 +8,20 @@ $Asset  = "dinero-sv2-miner-x86_64-pc-windows-msvc.exe"
 
 $Tag = $env:DINERO_MINER_VERSION
 if (-not $Tag) {
-    $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases"
-    $Tag = ($releases | Where-Object { $_.tag_name -like "miner-v*" } |
-            Select-Object -First 1).tag_name
+    try {
+        $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases"
+        $Tag = ($releases | Where-Object { $_.tag_name -like "miner-v*" } |
+                Select-Object -First 1).tag_name
+    } catch { }
+}
+if (-not $Tag) {
+    # GitHub limits API requests per internet address, which several people may
+    # share. The release page has no such limit, so ask it when the API refuses.
+    $request = [Net.WebRequest]::Create("https://github.com/$Repo/releases/latest")
+    $request.AllowAutoRedirect = $false
+    $response = $request.GetResponse()
+    if ($response.Headers["Location"] -match '/tag/(miner-v[^/]+)$') { $Tag = $Matches[1] }
+    $response.Close()
 }
 if (-not $Tag) { throw "no miner release found" }
 
