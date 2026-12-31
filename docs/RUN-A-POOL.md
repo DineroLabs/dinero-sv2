@@ -134,8 +134,10 @@ flags. Remove all backup options for a single pool. The backup cap defaults
 to the primary cap if omitted. Use distinct operators, Noise keys and sockets.
 Each pool maintains its own PPLNS window.
 
-Discovery ignores saved or built-in pool endpoints and never writes a discovered
-address to the miner configuration. Do not mix it with `--pool` or `--backup-pool`.
+Discovery ignores saved pool addresses and never writes a discovered address
+to the miner configuration. The desktop pool preset can also reach the same
+approved operator if its node ID, Noise key and fee meet your settings.
+Do not mix discovery with `--pool` or `--backup-pool`.
 On disconnect or a stalled job with a backup enabled, the miner retries with the
 other approved pool if available. It waits when no match remains. Set
 `--reconnect-secs 0` for a single attempt. Expiry applies at connection time.
