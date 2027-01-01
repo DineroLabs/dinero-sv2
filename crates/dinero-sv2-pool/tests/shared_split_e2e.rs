@@ -364,6 +364,7 @@ impl PoolProcess {
         let stderr_file = std::fs::File::create(&stderr_log).context("creating pool stderr log")?;
 
         let child = Command::new(binary)
+            .env("RUST_LOG", "dinero_sv2_pool=info")
             .arg("--ops-bind=")
             .arg("--bind")
             .arg(bind.to_string())
@@ -412,10 +413,21 @@ impl PoolProcess {
         })
     }
 
-    async fn wait_ready(&self) -> Result<()> {
+    async fn wait_ready(&mut self) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            if TcpStream::connect(self.bind).await.is_ok() {
+            // The spawned pool logs this after binding its listener. A separate
+            // probe can reach an unrelated socket and leaves an empty handshake.
+            if let Some(status) = self.child.try_wait()? {
+                bail!(
+                    "pool on {} exited during startup ({status}); stderr tail:\n{}",
+                    self.bind,
+                    self.tail_log()
+                );
+            }
+            if std::fs::read_to_string(&self.stderr_log)
+                .is_ok_and(|log| log.contains("dinero-sv2-pool listening"))
+            {
                 return Ok(());
             }
             if Instant::now() > deadline {
@@ -436,11 +448,30 @@ impl PoolProcess {
         match std::fs::read_to_string(&self.stderr_log) {
             Ok(s) => {
                 let start = s.len().saturating_sub(4000);
-                s[start..].to_string()
+                String::from_utf8_lossy(&s.as_bytes()[start..]).into_owned()
             }
             Err(e) => format!("<could not read pool log: {e}>"),
         }
     }
+}
+
+#[tokio::test]
+async fn pool_readiness_belongs_to_the_started_process() -> Result<()> {
+    let other = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let dir = tempfile::tempdir()?;
+    let mut pool = PoolProcess {
+        child: Command::new(env!("CARGO_BIN_EXE_dinero-sv2-pool"))
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+        bind: other.local_addr()?,
+        stderr_log: dir.path().join("pool.log"),
+    };
+    pool.child.wait()?;
+    assert!(pool.wait_ready().await.is_err());
+    Ok(())
 }
 
 impl Drop for PoolProcess {
@@ -1042,7 +1073,7 @@ async fn run_shared_split_profile(
     let stderr_log = tmpdir.join("pool.stderr.log");
 
     let pool_bind: SocketAddr = format!("127.0.0.1:{pool_port}").parse()?;
-    let pool = PoolProcess::spawn(
+    let mut pool = PoolProcess::spawn(
         pool_bind,
         &daemon.rpc_url,
         &daemon.cookie_path,
@@ -1061,10 +1092,10 @@ async fn run_shared_split_profile(
 
     let mut miner_a = MinerConn::connect(pool.bind, script_a.clone(), 1)
         .await
-        .context("miner A connect + shared handshake")?;
+        .with_context(|| format!("miner A connect + shared handshake: {}", pool.tail_log()))?;
     let mut miner_b = MinerConn::connect(pool.bind, script_b.clone(), 2)
         .await
-        .context("miner B connect + shared handshake")?;
+        .with_context(|| format!("miner B connect + shared handshake: {}", pool.tail_log()))?;
 
     let pre_accumulation_merkle_root = miner_a.wire.merkle_root;
 
@@ -1435,7 +1466,7 @@ async fn run_solo_miner(gpu: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let key_path = dir.path().join("pool.key");
     let keys = dinero_sv2_transport::StaticKeys::load_or_generate(&key_path)?;
-    let pool = PoolProcess::spawn(
+    let mut pool = PoolProcess::spawn(
         format!("127.0.0.1:{pool_port}").parse()?,
         &daemon.rpc_url,
         &daemon.cookie_path,
@@ -1907,7 +1938,7 @@ async fn mine_and_check_template(
     eprintln!("pool evidence: {}", evidence_dir.display());
     let key_path = evidence_dir.as_path().join("key");
     let keys = dinero_sv2_transport::StaticKeys::load_or_generate(&key_path)?;
-    let pool = PoolProcess::spawn(
+    let mut pool = PoolProcess::spawn(
         format!("127.0.0.1:{pool_port}").parse()?,
         &daemon.rpc_url,
         &daemon.cookie_path,
@@ -2314,7 +2345,7 @@ async fn run_pool_proof_recovery(
         .tempdir()?
         .keep();
     eprintln!("proof recovery evidence: {}", dir.as_path().display());
-    let pool = PoolProcess::spawn(
+    let mut pool = PoolProcess::spawn(
         format!("127.0.0.1:{pool_port}").parse()?,
         &proxy.url,
         &daemon.cookie_path,
@@ -2604,7 +2635,7 @@ async fn many_shared_miners_all_get_work_for_each_new_block() -> Result<()> {
 
     let dir = std::env::temp_dir().join(format!("dinero-sv2-many-miners-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
-    let pool = PoolProcess::spawn_paced(
+    let mut pool = PoolProcess::spawn_paced(
         SocketAddr::from(([127, 0, 0, 1], port + 20)),
         &daemon.rpc_url,
         &daemon.cookie_path,

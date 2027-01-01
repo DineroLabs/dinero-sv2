@@ -464,6 +464,7 @@ name = "dinero-miner-ux"
 version = "0.1.0"
 dependencies = [
  "bech32",
+ "clap",
  "dirs",
  "hex",
  "serde",

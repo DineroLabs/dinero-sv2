@@ -10,7 +10,7 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
-use dinero_miner_ux::config::FileConfig;
+use dinero_miner_ux::config::{backup_enabled, FileConfig};
 use dinero_miner_ux::display::{Display, SessionStats};
 use dinero_sv2_codec::sv2::{decode_window_status, encode_set_reward_mode};
 use dinero_sv2_codec::{
@@ -119,6 +119,17 @@ struct Args {
     #[arg(long, default_value_t = 5)]
     reconnect_secs: u64,
 
+    /// Optional independent pool. Retry alternates between the two on failure or job stall.
+    #[arg(long, requires = "backup_server_pubkey")]
+    backup_pool: Option<String>,
+
+    /// Expected Noise key for --backup-pool or --backup-pool-node.
+    #[arg(long)]
+    backup_server_pubkey: Option<String>,
+
+    #[command(flatten)]
+    discovery: dinero_miner_ux::discovery::DiscoveryArgs,
+
     /// Stop after this many block-target solutions (not share-target).
     /// 0 = run forever. Mostly for testing.
     #[arg(long, default_value_t = 0)]
@@ -170,6 +181,17 @@ fn main() -> Result<()> {
 
 async fn async_main() -> Result<()> {
     let args = Args::parse();
+    let discovery = args
+        .discovery
+        .policy(
+            args.server_pubkey.as_deref(),
+            args.backup_server_pubkey.as_deref(),
+            args.pool.is_some() || args.backup_pool.is_some(),
+        )
+        .map_err(anyhow::Error::msg)?;
+    if discovery.is_none() && args.backup_server_pubkey.is_some() && args.backup_pool.is_none() {
+        bail!("provide a backup pool for the backup Noise key");
+    }
 
     // ---- Config precedence: flags > saved file > built-in defaults ----
     let flags = args_to_flags(&args);
@@ -251,9 +273,22 @@ async fn async_main() -> Result<()> {
     }
     validate_reward_payout(reward_mode, &payout_script)?;
 
-    let pool = effective.pool.clone();
-    validate_pool_endpoint(&pool)?;
-    let pinned = parse_server_pubkey(effective.server_pubkey.as_deref())?;
+    // Discovery never inherits the saved or default endpoint/key.
+    let (pool, pinned) = if discovery.is_some() {
+        (
+            format!(
+                "p2p:{}",
+                args.discovery.pool_node.as_deref().unwrap_or_default()
+            ),
+            parse_server_pubkey(args.server_pubkey.as_deref())?,
+        )
+    } else {
+        validate_pool_endpoint(&effective.pool)?;
+        (
+            effective.pool.clone(),
+            parse_server_pubkey(effective.server_pubkey.as_deref())?,
+        )
+    };
     if pinned.is_none() {
         eprintln!(
             "warning: no server pubkey configured for pool {pool} — connection is unpinned (trust-on-first-use)"
@@ -263,7 +298,7 @@ async fn async_main() -> Result<()> {
     let reward_address = resolved_address
         .clone()
         .unwrap_or_else(|| "custom payout script".to_string());
-    if !args.no_save {
+    if !args.no_save && discovery.is_none() {
         save_config(&config_path, &file, &args, resolved_address);
     }
 
@@ -343,13 +378,68 @@ async fn async_main() -> Result<()> {
     // measured rate instead of a hardcoded `threads * 3 MH/s` lie.
     let measured_mhs_x100 = Arc::new(AtomicU64::new(0));
 
+    let backup_pin = parse_server_pubkey(args.backup_server_pubkey.as_deref())?;
+    if let Some(host) = &args.backup_pool {
+        validate_pool_endpoint(host)?;
+    }
+    let can_switch = if let Some(policy) = &discovery {
+        policy.has_backup()
+    } else {
+        backup_enabled(
+            &pool,
+            pinned.as_ref(),
+            args.backup_pool.as_deref(),
+            backup_pin.as_ref(),
+        )
+        .map_err(anyhow::Error::msg)?
+    } && args.reconnect_secs != 0;
+    let secondary = args
+        .backup_pool
+        .as_deref()
+        .or(args.discovery.backup_pool_node.as_deref())
+        .unwrap_or_default();
+    let mut backup = false;
     let mut blocks_found: u64 = 0;
     loop {
+        let discovered;
+        let (endpoint, key) = if let Some(policy) = &discovery {
+            match policy.resolve(backup) {
+                Ok(route) => {
+                    backup = route.backup;
+                    discovered = route.endpoint.to_string();
+                    let approved = if backup {
+                        backup_pin.as_ref()
+                    } else {
+                        pinned.as_ref()
+                    };
+                    let required = approved.context("missing approved Noise key")?;
+                    emitter.emit("pool_discovered",&serde_json::json!({"pool":discovered,"backup":backup,"fee_bps":route.fee_bps}));
+                    (discovered.as_str(), Some(required))
+                }
+                Err(reason) => {
+                    if args.reconnect_secs == 0 {
+                        bail!("{reason}");
+                    }
+                    eprintln!("Waiting for discovery: {reason}");
+                    emitter.emit(
+                        "reconnect_wait",
+                        &serde_json::json!({"seconds":args.reconnect_secs,"reason":reason}),
+                    );
+                    sleep(Duration::from_secs(args.reconnect_secs)).await;
+                    continue;
+                }
+            }
+        } else if backup {
+            (secondary, backup_pin.as_ref())
+        } else {
+            (pool.as_str(), pinned.as_ref())
+        };
         match run_session(
             &args,
-            &pool,
+            endpoint,
             reward_mode,
-            pinned.as_ref(),
+            key,
+            can_switch,
             &payout_script,
             threads,
             Arc::clone(&generation),
@@ -398,6 +488,17 @@ async fn async_main() -> Result<()> {
         if args.reconnect_secs == 0 {
             emitter.print_fx_summary();
             return Ok(());
+        }
+        if can_switch {
+            backup = !backup;
+            let next = if backup { secondary } else { pool.as_str() };
+            eprintln!(
+                "Pool session ended. Retrying {next} with its own pinned key and share window."
+            );
+            emitter.emit(
+                "pool_switch",
+                &serde_json::json!({"pool": next, "backup": backup}),
+            );
         }
         emitter.emit(
             "reconnect_wait",
@@ -572,6 +673,7 @@ async fn run_session(
     pool: &str,
     reward_mode: RewardModeChoice,
     pinned: Option<&[u8; 32]>,
+    can_switch: bool,
     payout_script: &[u8],
     threads: usize,
     generation: Arc<AtomicU64>,
@@ -579,121 +681,150 @@ async fn run_session(
     sampler_state: Arc<SamplerState>,
     emitter: &Emitter,
 ) -> Result<u64> {
-    // Resolve explicitly (per attempt, so a pool DNS repoint still takes
-    // effect at the next reconnect without a restart) so a connect failure
-    // can name the address we actually dialed. A hostname that resolves to
-    // an unexpected IP — e.g. a router or captive portal hijacking DNS — is
-    // otherwise invisible: the bare error only says "connection refused".
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(pool)
-        .await
-        .with_context(|| format!("resolve pool address {pool}"))?
-        .collect();
-    if addrs.is_empty() {
-        bail!("pool address {pool} resolved to no addresses");
-    }
-    let tcp = TcpStream::connect(addrs.as_slice())
-        .await
-        .with_context(|| {
-            let dialed = addrs
-                .iter()
-                .map(|a| a.to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("connect to pool {pool} (resolved to {dialed})")
-        })?;
-    let session = NoiseSession::initiate_nx(tcp, pinned)
-        .await
-        .context("noise handshake")?;
-    let peer_pubkey = hex::encode(session.peer_static_key());
-    emitter.emit(
-        "connected",
-        &serde_json::json!({
-            "pool": pool.to_string(),
-            "server_pubkey": peer_pubkey,
-            "threads": threads,
-        }),
-    );
+    // Bound DNS, TCP, Noise and channel startup together. A stalled primary
+    // cannot hold the approved fallback indefinitely.
+    let setup_channel = async {
+        // Resolve explicitly (per attempt, so a pool DNS repoint still takes
+        // effect at the next reconnect without a restart) so a connect failure
+        // can name the address we actually dialed. A hostname that resolves to
+        // an unexpected IP — e.g. a router or captive portal hijacking DNS — is
+        // otherwise invisible: the bare error only says "connection refused".
+        let addrs: Vec<std::net::SocketAddr> = if args.discovery.service_directory.is_some() {
+            vec![pool.parse().context("numeric pool socket required")?]
+        } else {
+            tokio::net::lookup_host(pool)
+                .await
+                .with_context(|| format!("resolve pool address {pool}"))?
+                .collect()
+        };
+        if addrs.is_empty() {
+            bail!("pool address {pool} resolved to no addresses");
+        }
+        let tcp = TcpStream::connect(addrs.as_slice())
+            .await
+            .with_context(|| {
+                let dialed = addrs
+                    .iter()
+                    .map(|a| a.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("connect to pool {pool} (resolved to {dialed})")
+            })?;
+        let session = NoiseSession::initiate_nx(tcp, pinned)
+            .await
+            .context("noise handshake")?;
+        let peer_pubkey = hex::encode(session.peer_static_key());
+        emitter.emit(
+            "connected",
+            &serde_json::json!({
+                "pool": pool.to_string(),
+                "server_pubkey": peer_pubkey,
+                "threads": threads,
+            }),
+        );
 
-    // Split into reader/writer halves. Reader runs in a dedicated task
-    // so its in-flight `read_frame` future is never dropped by a
-    // `select!` — dropping mid-read desyncs the Noise cipher and the
-    // pool immediately disconnects with a decrypt error.
-    let (mut reader, mut writer) = session.split();
+        // Split into reader/writer halves. Reader runs in a dedicated task
+        // so its in-flight `read_frame` future is never dropped by a
+        // `select!` — dropping mid-read desyncs the Noise cipher and the
+        // pool immediately disconnects with a decrypt error.
+        let (mut reader, mut writer) = session.split();
 
-    // ---- SetupConnection ----
-    let setup = SetupConnection {
-        protocol: PROTOCOL_MINING,
-        min_version: PROTOCOL_VERSION,
-        max_version: PROTOCOL_VERSION,
-        flags: dinero_sv2_codec::sv2::FLAG_POOL_VERSION
-            | dinero_sv2_codec::sv2::FLAG_JOB_HEIGHT
-            | dinero_sv2_codec::sv2::FLAG_IMMUTABLE_SOLO,
-        user_agent: args.user_agent.as_bytes().to_vec(),
-    };
-    writer
-        .write_frame(MSG_SETUP_CONNECTION, &encode_setup_connection(&setup)?)
-        .await?;
-    let (pool_version, height_enabled, immutable_solo_enabled) =
-        expect_setup_success(&mut reader).await?;
-    emitter.emit(
-        "software_versions",
-        &serde_json::json!({
-            "miner_version": env!("CARGO_PKG_VERSION"),
-            "pool_version": pool_version,
-        }),
-    );
-
-    // ---- OpenStandardMiningChannel ----
-    // Report the rolling measured hashrate from the previous session.
-    // First connect (atomic still 0) falls back to the ballpark guess so
-    // pools have a non-zero value to size targets from. Subsequent
-    // reconnects use the real number, which lets pool-side vardiff
-    // (#11) calibrate share targets to actual capacity instead of a
-    // hardcoded `threads * 3 MH/s` lie.
-    let measured = measured_mhs_x100.load(Ordering::Relaxed);
-    let nominal_hps = if measured > 0 {
-        (measured as f32 / 100.0) * 1_000_000.0
-    } else {
-        (threads as f32) * 3_000_000.0
-    };
-    let open = OpenStandardMiningChannel {
-        request_id: 1,
-        user_identity: args.user_agent.as_bytes().to_vec(),
-        nominal_hash_rate_bits: f32::to_bits(nominal_hps),
-        max_target: [0xFFu8; 32],
-    };
-    writer
-        .write_frame(
-            MSG_OPEN_STANDARD_MINING_CHANNEL,
-            &encode_open_standard_mining_channel(&open)?,
-        )
-        .await?;
-    let (channel_id, mut share_target) = expect_channel_open(&mut reader).await?;
-    emitter.emit(
-        "channel_open",
-        &serde_json::json!({
-            "channel_id": channel_id,
-            "share_target": hex::encode(share_target),
-            "reward_mode": reward_mode.as_str(),
-        }),
-    );
-
-    if reward_mode == RewardModeChoice::Shared || immutable_solo_enabled {
-        let declaration = SetRewardMode {
-            channel_id,
-            mode: if reward_mode == RewardModeChoice::Shared {
-                1
-            } else {
-                0
-            },
-            payout_script: payout_script.to_vec(),
+        // ---- SetupConnection ----
+        let setup = SetupConnection {
+            protocol: PROTOCOL_MINING,
+            min_version: PROTOCOL_VERSION,
+            max_version: PROTOCOL_VERSION,
+            flags: dinero_sv2_codec::sv2::FLAG_POOL_VERSION
+                | dinero_sv2_codec::sv2::FLAG_JOB_HEIGHT
+                | dinero_sv2_codec::sv2::FLAG_IMMUTABLE_SOLO,
+            user_agent: args.user_agent.as_bytes().to_vec(),
         };
         writer
-            .write_frame(MSG_SET_REWARD_MODE, &encode_set_reward_mode(&declaration)?)
+            .write_frame(MSG_SETUP_CONNECTION, &encode_setup_connection(&setup)?)
             .await?;
-    }
+        let (pool_version, height_enabled, immutable_solo_enabled) =
+            expect_setup_success(&mut reader).await?;
+        emitter.emit(
+            "software_versions",
+            &serde_json::json!({
+                "miner_version": env!("CARGO_PKG_VERSION"),
+                "pool_version": pool_version,
+            }),
+        );
 
-    // Move the reader into a task that forwards frames via channel.
+        // ---- OpenStandardMiningChannel ----
+        // Report the rolling measured hashrate from the previous session.
+        // First connect (atomic still 0) falls back to the ballpark guess so
+        // pools have a non-zero value to size targets from. Subsequent
+        // reconnects use the real number, which lets pool-side vardiff
+        // (#11) calibrate share targets to actual capacity instead of a
+        // hardcoded `threads * 3 MH/s` lie.
+        let measured = measured_mhs_x100.load(Ordering::Relaxed);
+        let nominal_hps = if measured > 0 {
+            (measured as f32 / 100.0) * 1_000_000.0
+        } else {
+            (threads as f32) * 3_000_000.0
+        };
+        let open = OpenStandardMiningChannel {
+            request_id: 1,
+            user_identity: args.user_agent.as_bytes().to_vec(),
+            nominal_hash_rate_bits: f32::to_bits(nominal_hps),
+            max_target: [0xFFu8; 32],
+        };
+        writer
+            .write_frame(
+                MSG_OPEN_STANDARD_MINING_CHANNEL,
+                &encode_open_standard_mining_channel(&open)?,
+            )
+            .await?;
+        let (channel_id, share_target) = expect_channel_open(&mut reader).await?;
+        emitter.emit(
+            "channel_open",
+            &serde_json::json!({
+                "channel_id": channel_id,
+                "share_target": hex::encode(share_target),
+                "reward_mode": reward_mode.as_str(),
+            }),
+        );
+
+        if reward_mode == RewardModeChoice::Shared || immutable_solo_enabled {
+            let declaration = SetRewardMode {
+                channel_id,
+                mode: if reward_mode == RewardModeChoice::Shared {
+                    1
+                } else {
+                    0
+                },
+                payout_script: payout_script.to_vec(),
+            };
+            writer
+                .write_frame(MSG_SET_REWARD_MODE, &encode_set_reward_mode(&declaration)?)
+                .await?;
+        }
+        Ok::<_, anyhow::Error>((
+            reader,
+            writer,
+            channel_id,
+            share_target,
+            height_enabled,
+            immutable_solo_enabled,
+        ))
+    };
+    let (
+        mut reader,
+        mut writer,
+        channel_id,
+        mut share_target,
+        height_enabled,
+        immutable_solo_enabled,
+    ) = if can_switch {
+        tokio::time::timeout(Duration::from_secs(20), setup_channel)
+            .await
+            .context("pool startup timed out")??
+    } else {
+        setup_channel.await?
+    };
+
     let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<Frame>();
     let reader_task = tokio::spawn(async move {
         loop {
@@ -726,8 +857,14 @@ async fn run_session(
     let cancel = Arc::new(AtomicBool::new(false));
     let (share_tx, mut share_rx) = mpsc::unbounded_channel::<FoundShare>();
 
-    let result: Result<u64> = loop {
+    // A failover pair requires regular work refreshes even on an unchanged tip.
+    // Only a decoded job resets this timer. Acknowledging stale shares is insufficient.
+    let mut work_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let result: Result<u64> = async { loop {
         tokio::select! {
+            _ = tokio::time::sleep_until(work_deadline), if can_switch => {
+                break Err(anyhow::anyhow!("pool stopped issuing mining jobs"));
+            }
             frame = frame_rx.recv() => {
                 let Some(frame) = frame else {
                     break Err(anyhow::anyhow!("pool closed the session"));
@@ -780,6 +917,7 @@ async fn run_session(
                     }
                     MSG_NEW_MINING_JOB => {
                         let (tmpl, height) = dinero_sv2_codec::decode_job_height(&frame.payload, height_enabled)?;
+                        work_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
                         emitter.emit("job_height", &serde_json::json!({"height": height}));
                         if reward_mode == RewardModeChoice::Shared {
                             current_shared_template = Some(tmpl.clone());
@@ -943,9 +1081,9 @@ async fn run_session(
                         timestamp: found.timestamp,
                         version: found.version,
                     };
-                    writer
-                        .write_frame(MSG_SUBMIT_SHARES_STANDARD, &encode_submit_shares(&share))
-                        .await?;
+                    tokio::time::timeout(Duration::from_secs(20),
+                        writer.write_frame(MSG_SUBMIT_SHARES_STANDARD, &encode_submit_shares(&share)))
+                        .await.context("share write timed out")??;
                 } else {
                     let ext = SubmitSharesExtendedDinero {
                         channel_id,
@@ -957,7 +1095,9 @@ async fn run_session(
                         coinbase_outputs: found.coinbase_outputs,
                     };
                     let buf = encode_submit_shares_extended(&ext)?;
-                    writer.write_frame(MSG_SUBMIT_SHARES_EXTENDED, &buf).await?;
+                    tokio::time::timeout(Duration::from_secs(20),
+                        writer.write_frame(MSG_SUBMIT_SHARES_EXTENDED, &buf))
+                        .await.context("share write timed out")??;
                 }
                 emitter.emit(
                     "share_submitted",
@@ -1002,7 +1142,7 @@ async fn run_session(
                 }
             }
         }
-    };
+    }}.await;
 
     reader_task.abort();
     // Bump generation so any hashing/telemetry threads still alive from
@@ -1944,4 +2084,33 @@ mod args_tests {
         assert_eq!(choose_mode(false, true, false, false), HumanV1);
         assert_eq!(choose_mode(false, true, false, true), Fx);
     }
+}
+
+#[test]
+fn discovery_cli_requires_explicit_key_and_fee_and_no_static_endpoint() {
+    let node = "a".repeat(40);
+    let key = "b".repeat(64);
+    let mut cli = vec![
+        "m",
+        "--service-directory",
+        "test.json",
+        "--pool-node",
+        &node,
+    ];
+    assert!(Args::try_parse_from(&cli).is_err());
+    cli.extend(["--server-pubkey", &key, "--max-pool-fee-bps", "150"]);
+    let parsed = Args::try_parse_from(&cli).unwrap();
+    assert!(parsed
+        .discovery
+        .policy(parsed.server_pubkey.as_deref(), None, false)
+        .unwrap()
+        .is_some());
+    let other = "c".repeat(40);
+    let pin = "d".repeat(64);
+    cli.extend(["--backup-pool-node", &other]);
+    assert!(Args::try_parse_from(&cli).is_err());
+    cli.extend(["--backup-server-pubkey", &pin]);
+    assert!(Args::try_parse_from(&cli).is_ok());
+    cli.extend(["--pool", "ignored.example:4444"]);
+    assert!(Args::try_parse_from(&cli).is_err());
 }

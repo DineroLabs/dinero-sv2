@@ -236,3 +236,42 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+/// A backup is an explicit pair, never a DNS fallback or an untrusted peer hint.
+pub fn backup_enabled(
+    primary: &str,
+    primary_key: Option<&[u8; 32]>,
+    secondary: Option<&str>,
+    secondary_key: Option<&[u8; 32]>,
+) -> Result<bool, &'static str> {
+    match (secondary, secondary_key) {
+        (None, None) => Ok(false),
+        (Some(endpoint), Some(key)) => {
+            let first = primary_key.ok_or("a backup requires a pinned primary pool")?;
+            if primary.eq_ignore_ascii_case(endpoint) || first == key {
+                return Err("independent pools require distinct endpoints and Noise keys");
+            }
+            Ok(true)
+        }
+        _ => Err("provide both --backup-pool and --backup-server-pubkey"),
+    }
+}
+
+#[cfg(test)]
+mod failover_tests {
+    use super::*;
+
+    #[test]
+    fn no_redirect_unless_two_independent_pools_are_explicitly_pinned() {
+        let check = |a, b, c| backup_enabled("primary:4444", a, b, c);
+        let a = [1; 32];
+        let b = [2; 32];
+        assert_eq!(check(None, None, None), Ok(false));
+        assert!(check(None, Some("secondary:4444"), Some(&b)).is_err());
+        assert!(check(Some(&a), Some("secondary:4444"), None).is_err());
+        assert!(check(Some(&a), None, Some(&b)).is_err());
+        assert!(check(Some(&a), Some("PRIMARY:4444"), Some(&b)).is_err());
+        assert!(check(Some(&a), Some("secondary:4444"), Some(&a)).is_err());
+        assert_eq!(check(Some(&a), Some("secondary:4444"), Some(&b)), Ok(true));
+    }
+}
